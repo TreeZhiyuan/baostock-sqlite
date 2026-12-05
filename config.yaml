@@ -10,7 +10,7 @@
 # ---------------------------------------------------------------------------
 api:
   socket_timeout: 30  # seconds for socket recv/connect
-  daily_request_limit: 48000  # daily API request limit
+  daily_request_limit: 48600  # daily API request limit
   min_request_interval: 0.30  # seconds floor between API requests (throttle); <=0 disables
   blacklist_backoff_minutes: 120  # data/.blacklisted 退避窗口(分钟);monitor 亦从 config_loader 读此值
 
@@ -80,7 +80,7 @@ download:
 # ---------------------------------------------------------------------------
 stocks:
   filter: "type in ('1','5') AND status='1'"  # SQL filter for stock selection
-  batch_size: 200  # stocks per batch; also the pacing window (pause once per N API requests)
+  batch_size: 60  # stocks per batch; also the pacing window (pause once per N API requests)
   batch_sleep: 1  # seconds to pause after each pacing window (K-line/dividend/adjust/report)
 
 # ---------------------------------------------------------------------------

@@ -35,6 +35,12 @@ import sys
 from datetime import datetime
 from pathlib import Path
 
+# 强制 stdout/stderr 使用 UTF-8，避免在 Windows cmd 中输出中文乱码
+if sys.stdout and hasattr(sys.stdout, "reconfigure"):
+    sys.stdout.reconfigure(encoding="utf-8")
+if sys.stderr and hasattr(sys.stderr, "reconfigure"):
+    sys.stderr.reconfigure(encoding="utf-8")
+
 # 项目根目录 = 本文件上一级的上一级
 ROOT = Path(__file__).resolve().parent.parent
 DATA_DIR = ROOT / "data"
