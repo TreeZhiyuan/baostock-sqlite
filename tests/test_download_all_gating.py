@@ -113,8 +113,8 @@ def run_download_all(monkeypatch, tmp_path):
     def _run(config):
         db_path = tmp_path / "test.db"
         conn = sqlite3.connect(str(db_path))
-        conn.execute("CREATE TABLE stock_basic (code TEXT, type INTEGER)")
-        conn.execute("INSERT INTO stock_basic VALUES ('sh.600000', 1)")
+        conn.execute("CREATE TABLE stock_basic (code TEXT, type TEXT)")
+        conn.execute("INSERT INTO stock_basic VALUES ('sh.600000', '1')")
         conn.commit()
         conn.close()
 
@@ -137,6 +137,8 @@ def run_download_all(monkeypatch, tmp_path):
             )
         monkeypatch.setattr(download_all, "DBManager", FakeDBManager)
         monkeypatch.setattr(download_all, "DB_PATH", db_path)
+        # 隔离真实 config 的 stocks.filter(含 status 列),让测试不依赖 config.yaml 具体值
+        monkeypatch.setattr(download_all, "get_stock_filter", lambda: "type='1'")
         monkeypatch.setattr(download_all, "is_past_shutdown_time", lambda: False)
         monkeypatch.setattr(config_loader, "get_download_config", lambda: config)
         monkeypatch.setitem(sys.modules, "datetime", _fake_datetime_module())

@@ -177,6 +177,10 @@ class TestSetupLogging:
             logger = setup_logging("test_file", str(log_path))
             assert log_path.exists()
             assert any(isinstance(h, logging.FileHandler) for h in logger.handlers)
+            # Windows: 显式关闭 handler 释放文件句柄,否则 TemporaryDirectory 清理时
+            # 会因文件仍被占用而抛 PermissionError (WinError 32)。
+            for h in logger.handlers:
+                h.close()
 
     def test_log_level_is_info(self):
         logger = setup_logging("test_level")

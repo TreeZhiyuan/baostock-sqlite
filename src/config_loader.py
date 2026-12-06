@@ -40,7 +40,7 @@ def load_config(config_path: Path | None = None) -> dict[str, Any]:
         return {}
 
     try:
-        with open(path) as f:
+        with open(path, encoding="utf-8") as f:
             config = yaml.safe_load(f)
             _config_cache = config if config else {}
             return _config_cache

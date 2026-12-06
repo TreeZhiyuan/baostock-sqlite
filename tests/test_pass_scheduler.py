@@ -41,6 +41,7 @@ def test_productive_pass_sleeps_base_interval(monkeypatch):
     sent = _capture_send(monkeypatch)
     _stub_shutdown(monkeypatch, False)
     monkeypatch.setattr(helpers, "get_productive_pass_interval_minutes", lambda: 10)
+    monkeypatch.setattr(helpers, "get_daily_request_limit", lambda: 46000)
     sleeps = []
     monkeypatch.setattr(helpers.time, "sleep", lambda s: sleeps.append(s))
 
@@ -65,6 +66,7 @@ def test_backoff_resets_after_productive_pass(monkeypatch):
     _stub_shutdown(monkeypatch, False)
     monkeypatch.setattr(helpers, "get_productive_pass_interval_minutes", lambda: 10)
     monkeypatch.setattr(helpers, "get_idle_pass_interval_minutes", lambda: 90)
+    monkeypatch.setattr(helpers, "get_daily_request_limit", lambda: 46000)
     sleeps = []
     monkeypatch.setattr(helpers.time, "sleep", lambda s: sleeps.append(s))
 
@@ -142,6 +144,7 @@ def test_idle_pass_sleeps_in_segments_with_heartbeat(monkeypatch):
     sent = _capture_send(monkeypatch)
     _stub_shutdown(monkeypatch, False)
     monkeypatch.setattr(helpers, "get_idle_pass_interval_minutes", lambda: 10)
+    monkeypatch.setattr(helpers, "get_daily_request_limit", lambda: 46000)
     sleeps = []
     monkeypatch.setattr(helpers.time, "sleep", lambda s: sleeps.append(s))
     logger = MagicMock()
@@ -193,6 +196,7 @@ def test_sleep_crossing_shutdown_sends_report(monkeypatch):
 
 def test_systemexit_1_sends_limit_reason_loop(monkeypatch):
     sent = _capture_send(monkeypatch)
+    monkeypatch.setattr(helpers, "get_daily_request_limit", lambda: 46000)
 
     def hit_limit():
         raise SystemExit(1)

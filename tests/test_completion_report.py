@@ -45,6 +45,7 @@ def test_shutdown_time_sends_shutdown_reason(monkeypatch):
 
 def test_systemexit_1_sends_limit_reason(monkeypatch):
     sent = _capture_send(monkeypatch)
+    monkeypatch.setattr(helpers, "get_daily_request_limit", lambda: 46000)
 
     def hit_limit():
         raise SystemExit(1)
@@ -102,7 +103,7 @@ def test_send_daily_report_invokes_with_flags(monkeypatch):
     helpers.send_daily_report("测试原因")
 
     cmd, kwargs = calls[0]
-    assert cmd[1].endswith("scripts/daily_report.py")
+    assert Path(cmd[1]).name == "daily_report.py"
     assert "--if-needed" in cmd
     assert cmd[cmd.index("--date") + 1] == date.today().isoformat()
     assert cmd[cmd.index("--reason") + 1] == "测试原因"

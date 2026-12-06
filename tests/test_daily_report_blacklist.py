@@ -4,7 +4,9 @@
 日报不得替我们把封禁续上),直接用标记内容出状态;未在退避期才走原探测。
 """
 
+import os
 import sys
+import time
 from pathlib import Path
 
 import pytest
@@ -30,6 +32,10 @@ class FakeRs:
 def test_daily_report_skips_probe_during_backoff(monkeypatch, tmp_path):
     marker = tmp_path / ".blacklisted"
     marker.write_text("{}")  # 封禁退避中(monitor touch 形态)
+    # 消除 mtime 精度噪声:Windows 上 st_mtime 可能比 time.time() 略大,
+    # 触发 fail-open 使退避判定失效;显式拨到过去确保 age>0。
+    past = time.time() - 10
+    os.utime(marker, (past, past))
     monkeypatch.setattr(blacklist, "marker_path", lambda: marker)
     monkeypatch.delenv("BAOSTOCK_IGNORE_BLACKLIST", raising=False)
     blacklist.set_bypass(False)

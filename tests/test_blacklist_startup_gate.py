@@ -4,8 +4,10 @@
 不发日报;报错文案自带解法;--ignore-blacklist / BAOSTOCK_IGNORE_BLACKLIST=1 放行。
 """
 
+import os
 import subprocess
 import sys
+import time
 from pathlib import Path
 
 import pytest
@@ -26,6 +28,11 @@ def _arm_fresh_marker(monkeypatch, tmp_path):
     """放行 conftest 旁路,并把标记指向 tmp_path 的新鲜标记(模拟封禁中)。"""
     marker = tmp_path / ".blacklisted"
     marker.write_text("{}")
+    # 消除 mtime 精度噪声:Windows 上刚写入的文件 st_mtime 可能比 time.time()
+    # 略大(age≈-0s),触发 in_backoff 的 fail-open 使闸门失效。显式把 mtime
+    # 拨到 10 秒前,确保 age>0 且远小于退避窗口,稳定模拟"封禁中"。
+    past = time.time() - 10
+    os.utime(marker, (past, past))
     monkeypatch.setattr(blacklist, "marker_path", lambda: marker)
     monkeypatch.delenv("BAOSTOCK_IGNORE_BLACKLIST", raising=False)
     blacklist.set_bypass(False)

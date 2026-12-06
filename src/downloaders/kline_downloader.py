@@ -70,6 +70,16 @@ class KlineDownloader(BaseDownloader):
 
                 effective_end = end_date or "9999-99-99"
                 effective_start = max(start_date, stock_ipo) if stock_ipo else start_date
+                # 新上市标的边界:挂牌/IPO 日晚于本阶段终点(典型如月线「完整性保护」把
+                # end_date 压到上月末),该标的在此区间无任何 K 线可拉,直接跳过,
+                # 避免向 BaoStock 发出 start_date > end_date 的非法请求(服务端返回 10004009)。
+                if stock_ipo and stock_ipo > effective_end:
+                    self._checkpoint_data = {
+                        "table": table,
+                        "adjustflag": adjustflag,
+                        "last_code": code,
+                    }
+                    continue
                 if stock_out and stock_out < effective_start:
                     continue
                 if stock_out and stock_out <= effective_end and last and last >= stock_out:
@@ -82,6 +92,14 @@ class KlineDownloader(BaseDownloader):
 
                 actual_start = max(effective_start, last) if last else effective_start
                 if last and last >= effective_end:
+                    self._checkpoint_data = {
+                        "table": table,
+                        "adjustflag": adjustflag,
+                        "last_code": code,
+                    }
+                    continue
+                # 兜底:无论何种原因,起点晚于终点都不发起请求(防御 start>end 非法请求)
+                if actual_start > effective_end:
                     self._checkpoint_data = {
                         "table": table,
                         "adjustflag": adjustflag,

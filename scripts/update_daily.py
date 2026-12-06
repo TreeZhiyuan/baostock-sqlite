@@ -7,7 +7,7 @@ from datetime import datetime, timedelta
 sys.path.insert(0, str(Path(__file__).parent.parent))
 
 from src.config import DB_PATH, DAILY_SHUTDOWN_TIME
-from src.config_loader import is_download_enabled, get_stock_filter
+from src.config_loader import is_download_enabled, get_stock_filter, get_kline_start_date
 from src.db_manager import DBManager
 from src.utils import blacklist
 from src.utils.helpers import run_main_with_report, setup_logging
@@ -118,66 +118,44 @@ def main():
                 else:
                     logger.info("Daily K-line is disabled in config. Skipping.")
 
-                # 周线：距上次周线数据 >= 7 天才下载（跨周才有新数据），节省 ~16K 次/天 API 请求
+                # 周线：起点用 config 下限，底层按单股 max(config_start, last, ipo) 增量；
+                # 周五 guard 保证只在本自然周完成后才拉取。
                 if is_download_enabled("kline", "weekly"):
-                    latest_weekly = datetime.strptime(db.get_max_date("all_stock_weekly") or "1990-12-19", "%Y-%m-%d")
-                    should_update_weekly = (target_dt - latest_weekly).days >= 7
-
-                    if should_update_weekly:
-                        # Week-completion guard: BaoStock only returns weekly data for completed
-                        # calendar weeks (Mon-Fri). If the Friday of target_date's week hasn't
-                        # arrived yet, the week is incomplete and all requests return rows=0.
-                        friday_of_target_week = target_dt + timedelta(days=(4 - target_dt.weekday()))
-                        if friday_of_target_week.date() > target_dt.date():
-                            logger.info(
-                                f"Skipping weekly K-line: target {target_date} "
-                                f"({target_dt.strftime('%A')}) is before the Friday of its week "
-                                f"({friday_of_target_week.strftime('%Y-%m-%d')}), week not yet complete."
-                            )
-                        else:
-                            weekly_start = (latest_weekly + timedelta(days=1)).strftime("%Y-%m-%d")
-                            if target_date >= weekly_start:
-                                logger.info(f"Updating weekly K-line: {weekly_start} → {target_date}")
-                                dl.download_weekly_kline(codes, start_date=weekly_start, end_date=target_date)
-                            else:
-                                logger.info("Weekly K-line is up to date. Skipping.")
+                    # Week-completion guard: BaoStock only returns weekly data for completed
+                    # calendar weeks (Mon-Fri). If the Friday of target_date's week hasn't
+                    # arrived yet, the week is incomplete and all requests return rows=0.
+                    friday_of_target_week = target_dt + timedelta(days=(4 - target_dt.weekday()))
+                    if friday_of_target_week.date() > target_dt.date():
+                        logger.info(
+                            f"Skipping weekly K-line: target {target_date} "
+                            f"({target_dt.strftime('%A')}) is before the Friday of its week "
+                            f"({friday_of_target_week.strftime('%Y-%m-%d')}), week not yet complete."
+                        )
                     else:
-                        logger.info(f"Skipping weekly K-line (latest: {latest_weekly.strftime('%Y-%m-%d')}, {(target_dt - latest_weekly).days}d < 7d).")
+                        weekly_start = get_kline_start_date("weekly")
+                        logger.info(f"Updating weekly K-line (per-stock floor {weekly_start}) → {kline_end_date}")
+                        dl.download_weekly_kline(codes, start_date=weekly_start, end_date=kline_end_date)
                 else:
                     logger.info("Weekly K-line is disabled in config. Skipping.")
 
-                # 月线：仅每月前 3 个交易日下载，节省 ~16K 次/天 API 请求
+                # 月线：起点用 config 下限，底层按单股 max(config_start, last, ipo) 增量；
+                # 月完成 guard 保证只下载到上一个完整自然月（空表时也能自举全量）。
                 if is_download_enabled("kline", "monthly"):
-                    latest_monthly = datetime.strptime(db.get_max_date("all_stock_monthly") or "1990-12-19", "%Y-%m-%d")
-                    first_day_of_month = target_dt.replace(day=1)
-                    trading_days_so_far = db.get_trading_days_in_range(
-                        first_day_of_month.strftime("%Y-%m-%d"),
-                        target_date,
-                    )
-                    should_update_monthly = len(trading_days_so_far) <= 3
+                    # Month-completion guard: BaoStock only returns monthly data for
+                    # completed months. If target_date is still in the current month,
+                    # we can only download up to the last day of the previous month.
+                    first_day_of_target_month = target_dt.replace(day=1)
+                    last_day_of_prev_month = first_day_of_target_month - timedelta(days=1)
+                    monthly_end_date = last_day_of_prev_month.strftime("%Y-%m-%d")
 
-                    if should_update_monthly:
-                        monthly_start_dt = latest_monthly + timedelta(days=1)
-                        monthly_start = monthly_start_dt.strftime("%Y-%m-%d")
-                        if monthly_start_dt.month == latest_monthly.month and monthly_start_dt.year == latest_monthly.year:
-                            logger.info(
-                                f"Skipping monthly K-line: start {monthly_start} still in same month as latest data ({latest_monthly.strftime('%Y-%m-%d')}), no complete new month to fetch."
-                            )
-                        else:
-                            # Month-completion guard: BaoStock only returns monthly data for
-                            # completed months. If target_date is still in the current month,
-                            # we can only download up to the last day of the previous month.
-                            first_day_of_target_month = target_dt.replace(day=1)
-                            last_day_of_prev_month = first_day_of_target_month - timedelta(days=1)
-                            monthly_end_date = last_day_of_prev_month.strftime("%Y-%m-%d")
-
-                            if monthly_end_date < monthly_start:
-                                logger.info("Monthly K-line is up to date. Skipping.")
-                            else:
-                                logger.info(f"Updating monthly K-line: {monthly_start} → {monthly_end_date} (previous complete month)")
-                                dl.download_monthly_kline(codes, start_date=monthly_start, end_date=monthly_end_date)
+                    monthly_start = get_kline_start_date("monthly")
+                    if monthly_end_date < monthly_start:
+                        logger.info(
+                            f"Monthly K-line is up to date (config start {monthly_start} later than last complete month {monthly_end_date}). Skipping."
+                        )
                     else:
-                        logger.info(f"Skipping monthly K-line (latest: {latest_monthly.strftime('%Y-%m-%d')}, {len(trading_days_so_far)} trading days into month).")
+                        logger.info(f"Updating monthly K-line (per-stock floor {monthly_start}) → {monthly_end_date} (previous complete month)")
+                        dl.download_monthly_kline(codes, start_date=monthly_start, end_date=monthly_end_date)
                 else:
                     logger.info("Monthly K-line is disabled in config. Skipping.")
         else:

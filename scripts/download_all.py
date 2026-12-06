@@ -145,19 +145,10 @@ def main() -> int:
         target_date = (datetime.now() - timedelta(days=1)).strftime("%Y-%m-%d")
         kline_end_date = db.get_latest_trading_day_on_or_before(target_date)
 
-        # 周线：距上次周线数据 >= 7 天才下载（跨周才有新数据），节省 ~16K 次/天 API 请求
+        # 周线/月线起点不再用"全表最大日期+1"，改用 config 下限，交由底层
+        # _download_kline_batch 逐股判定 actual_start = max(config_start, 单股last, 上市日)，
+        # 从而精确增量并回补单股历史空洞（含空表自举）。
         target_dt = datetime.strptime(target_date, "%Y-%m-%d")
-        latest_weekly = datetime.strptime(db.get_max_date("all_stock_weekly") or "1990-12-19", "%Y-%m-%d")
-        should_update_weekly = (target_dt - latest_weekly).days >= 7
-
-        # 月线：仅每月前 3 个交易日下载，节省 ~16K 次/天 API 请求
-        latest_monthly = datetime.strptime(db.get_max_date("all_stock_monthly") or "1990-12-19", "%Y-%m-%d")
-        first_day_of_month = target_dt.replace(day=1)
-        trading_days_so_far = db.get_trading_days_in_range(
-            first_day_of_month.strftime("%Y-%m-%d"),
-            target_date,
-        )
-        should_update_monthly = len(trading_days_so_far) <= 3
     logger.info("Database initialized.")
 
     if kline_end_date:
@@ -230,7 +221,7 @@ def main() -> int:
                 if not dl._interrupted:
                     if not is_download_enabled("kline", "weekly"):
                         logger.info("Weekly K-line is disabled in config. Skipping.")
-                    elif should_update_weekly:
+                    else:
                         # Week-completion guard: BaoStock only returns weekly data for completed
                         # calendar weeks (Mon-Fri). If the Friday of target_date's week hasn't
                         # arrived yet, the week is incomplete and all requests return rows=0.
@@ -242,43 +233,36 @@ def main() -> int:
                                 f"({friday_of_target_week.strftime('%Y-%m-%d')}), week not yet complete."
                             )
                         else:
-                            weekly_start = (latest_weekly + timedelta(days=1)).strftime("%Y-%m-%d")
-                            if kline_end_date >= weekly_start:
-                                logger.info(f"Updating weekly K-line: {weekly_start} → {kline_end_date}")
-                                kline_results["weekly"] = dl.download_weekly_kline(
-                                    codes, start_date=weekly_start, end_date=kline_end_date,
-                                )
-                            else:
-                                logger.info("Weekly K-line is up to date. Skipping.")
-                    else:
-                        logger.info(f"Skipping weekly K-line (latest: {latest_weekly.strftime('%Y-%m-%d')}, {(target_dt - latest_weekly).days}d < 7d).")
+                            # 起点用 config 下限，底层按单股 max(config_start, last, ipo) 增量，
+                            # 既能拉本周新周线，也能回补单股历史空洞。
+                            weekly_start = get_kline_start_date("weekly")
+                            logger.info(f"Updating weekly K-line (per-stock floor {weekly_start}) → {kline_end_date}")
+                            kline_results["weekly"] = dl.download_weekly_kline(
+                                codes, start_date=weekly_start, end_date=kline_end_date,
+                            )
                 if not dl._interrupted:
                     if not is_download_enabled("kline", "monthly"):
                         logger.info("Monthly K-line is disabled in config. Skipping.")
-                    elif should_update_monthly:
-                        monthly_start_dt = latest_monthly + timedelta(days=1)
-                        monthly_start = monthly_start_dt.strftime("%Y-%m-%d")
-                        if monthly_start_dt.month == latest_monthly.month and monthly_start_dt.year == latest_monthly.year:
+                    else:
+                        # Month-completion guard: BaoStock only returns monthly data for
+                        # completed months. If target_date is still in the current month,
+                        # we can only download up to the last day of the previous month.
+                        first_day_of_target_month = target_dt.replace(day=1)
+                        last_day_of_prev_month = first_day_of_target_month - timedelta(days=1)
+                        monthly_end_date = last_day_of_prev_month.strftime("%Y-%m-%d")
+
+                        # 起点用 config 下限，底层按单股 max(config_start, last, ipo) 增量，
+                        # 既能补齐上月新完成的月线，也能回补单股历史空洞；空表时也能自举全量。
+                        monthly_start = get_kline_start_date("monthly")
+                        if monthly_end_date < monthly_start:
                             logger.info(
-                                f"Skipping monthly K-line: start {monthly_start} still in same month as latest data ({latest_monthly.strftime('%Y-%m-%d')}), no complete new month to fetch."
+                                f"Monthly K-line is up to date (config start {monthly_start} later than last complete month {monthly_end_date}). Skipping."
                             )
                         else:
-                            # Month-completion guard: BaoStock only returns monthly data for
-                            # completed months. If target_date is still in the current month,
-                            # we can only download up to the last day of the previous month.
-                            first_day_of_target_month = target_dt.replace(day=1)
-                            last_day_of_prev_month = first_day_of_target_month - timedelta(days=1)
-                            monthly_end_date = last_day_of_prev_month.strftime("%Y-%m-%d")
-
-                            if monthly_end_date < monthly_start:
-                                logger.info("Monthly K-line is up to date. Skipping.")
-                            else:
-                                logger.info(f"Updating monthly K-line: {monthly_start} → {monthly_end_date} (previous complete month)")
-                                kline_results["monthly"] = dl.download_monthly_kline(
-                                    codes, start_date=monthly_start, end_date=monthly_end_date,
-                                )
-                    else:
-                        logger.info(f"Skipping monthly K-line (latest: {latest_monthly.strftime('%Y-%m-%d')}, {len(trading_days_so_far)} trading days into month).")
+                            logger.info(f"Updating monthly K-line (per-stock floor {monthly_start}) → {monthly_end_date} (previous complete month)")
+                            kline_results["monthly"] = dl.download_monthly_kline(
+                                codes, start_date=monthly_start, end_date=monthly_end_date,
+                            )
                 if not dl._interrupted:
                     dl.clear_checkpoint(ckpt_path)
             new_rows += dl.new_rows

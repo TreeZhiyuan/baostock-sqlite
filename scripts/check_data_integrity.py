@@ -10,6 +10,7 @@
 用法：
     .venv/bin/python scripts/check_data_integrity.py                  # 全部检查
     .venv/bin/python scripts/check_data_integrity.py --date 2026-07-20  # 指定校验基准日
+    .venv/bin/python scripts/check_data_integrity.py --start 2000-01-01 # 限定K线检查起始日(L2/L3/L6)
     .venv/bin/python scripts/check_data_integrity.py --level 3        # 仅检查特定层级
     .venv/bin/python scripts/check_data_integrity.py --code sh.600000 # 只检查指定股票
 """
@@ -30,7 +31,8 @@ from src.config import DB_PATH, INDEX_CODES
 class DataIntegrityChecker:
     """数据完整性校验器"""
 
-    def __init__(self, db_path: Path, check_date: str | None = None, codes: set[str] | None = None):
+    def __init__(self, db_path: Path, check_date: str | None = None,
+                 codes: set[str] | None = None, start_date: str | None = None):
         """
         初始化校验器
         
@@ -38,10 +40,13 @@ class DataIntegrityChecker:
             db_path: 数据库路径
             check_date: 校验基准日 (YYYY-MM-DD)，默认为今天
             codes: 只检查指定的股票代码集合，None 表示检查所有
+            start_date: K线检查起始日 (YYYY-MM-DD)，仅作用于 L2/L3/L6，
+                        None 表示从各股票上市日 / 指数数据起始日起算
         """
         self.db_path = db_path
         self.check_date = check_date or date.today().isoformat()
         self.codes = codes
+        self.start_date = start_date
         
         self.conn = sqlite3.connect(str(db_path))
         self.conn.row_factory = sqlite3.Row
@@ -110,13 +115,108 @@ class DataIntegrityChecker:
             cutoff = self.expected_cutoff or "9999-12-31"
             return min(out_date, cutoff)
 
-    def _expected_trading_days(self, code: str) -> int:
-        """基于 stock_basic.ipo_date/out_date + trade_dates 计算预期交易日数"""
+    def _effective_start(self, stock: dict) -> str:
+        """预期区间下限：取 start_date 与 ipo_date 的较晚者。
+
+        仅用于 K线检查 (L2/L3)。未指定 --start 时退回各股票上市日，
+        行为与改造前一致。
+        """
+        ipo = stock.get("ipo_date") or ""
+        if not self.start_date:
+            return ipo
+        return max(ipo, self.start_date) if ipo else self.start_date
+
+    @staticmethod
+    def _period_key(date_str: str, freq: str) -> str:
+        """把交易日归一到周期键。freq: daily(日期) / weekly(ISO周) / monthly(年月)。
+
+        周键用 ISO 周并补零，保证字典序即时间序（跨年周也能正确对齐）；
+        月键直接取 YYYY-MM。实际数据的 date 落在哪一周/月，就归入哪个键，
+        因此无需假设周线 date 是"该周最后交易日"这类具体星期。
+        """
+        if freq == "weekly":
+            iso = date.fromisoformat(date_str).isocalendar()
+            return f"{iso[0]}-W{iso[1]:02d}"
+        if freq == "monthly":
+            return date_str[:7]
+        return date_str
+
+    def _expected_periods(self, code: str, freq: str) -> int:
+        """区间内预期周期数：daily=交易日数，weekly=有交易的周数，monthly=有交易的月数。"""
         stock = self.stocks.get(code)
         if not stock or not stock["ipo_date"]:
             return 0
         effective_end = self._effective_end(stock)
-        return len([d for d in self.trading_days if stock["ipo_date"] <= d <= effective_end])
+        effective_start = self._effective_start(stock)
+        keys = {self._period_key(d, freq) for d in self.trading_days
+                if effective_start <= d <= effective_end}
+        return len(keys)
+
+    def _actual_periods(self, table: str, code: str, adjustflag: int, freq: str) -> int:
+        """表中实际周期数（按 freq 聚合去重）。"""
+        rows = self.conn.execute(
+            f"SELECT DISTINCT date FROM {table} WHERE code = ? AND adjustflag = ?",
+            (code, adjustflag),
+        ).fetchall()
+        return len({self._period_key(r[0], freq) for r in rows})
+
+    def _expected_trading_days(self, code: str) -> int:
+        """基于 stock_basic.ipo_date/out_date + trade_dates 计算预期交易日数"""
+        return self._expected_periods(code, "daily")
+
+    def _check_coverage(self, table: str, freq: str, codes: list[str]) -> tuple[dict, list]:
+        """对单张K线表按三种复权统计覆盖率。
+
+        返回 (按复权分组的统计, 低覆盖股票列表)。freq 决定周期口径：
+        daily 按交易日、weekly 按 ISO 周、monthly 按自然月。
+        """
+        coverage: dict[str, dict] = {}
+        low: list[dict] = []
+        for adjustflag in [1, 2, 3]:
+            stats = {"fully_covered": 0, "above_95": 0, "between_80_95": 0,
+                     "below_80": 0, "zero_data": 0}
+            for code in codes:
+                stock = self.stocks[code]
+                if not stock["ipo_date"]:
+                    continue
+
+                expected = self._expected_periods(code, freq)
+                if expected == 0:
+                    continue
+                actual = self._actual_periods(table, code, adjustflag, freq)
+
+                record = {
+                    "code": code,
+                    "code_name": stock["code_name"],
+                    "ipo_date": stock["ipo_date"],
+                    "out_date": stock["out_date"],
+                    "status": stock["status"],
+                    "freq": freq,
+                    "adjustflag": adjustflag,
+                    "expected_periods": expected,
+                    "actual_periods": actual,
+                }
+
+                if actual == 0:
+                    stats["zero_data"] += 1
+                    record["coverage"] = 0.0
+                    low.append(record)
+                else:
+                    cov = actual / expected
+                    record["coverage"] = round(cov, 4)
+                    if cov >= 1.0:
+                        stats["fully_covered"] += 1
+                    elif cov >= 0.95:
+                        stats["above_95"] += 1
+                    elif cov >= 0.80:
+                        stats["between_80_95"] += 1
+                        low.append(record)
+                    else:
+                        stats["below_80"] += 1
+                        low.append(record)
+
+            coverage[f"adjustflag_{adjustflag}"] = stats
+        return coverage, low
 
     def _get_stock_codes(self) -> list[str]:
         """获取要检查的股票代码列表"""
@@ -194,9 +294,9 @@ class DataIntegrityChecker:
         return result
 
     def check_L2_kline_coverage(self) -> dict:
-        """L2: K线数据覆盖率"""
+        """L2: K线数据覆盖率（日/周/月线 × 三种复权）"""
         result = {
-            "daily": {"adjustflag_1": {}, "adjustflag_2": {}, "adjustflag_3": {}},
+            "daily": {},
             "weekly": {},
             "monthly": {},
             "low_coverage_stocks": [],
@@ -206,76 +306,12 @@ class DataIntegrityChecker:
         if not codes:
             return result
 
-        for adjustflag in [1, 2, 3]:
-            stats = {"fully_covered": 0, "above_95": 0, "between_80_95": 0, "below_80": 0, "zero_data": 0}
-            
-            for code in codes:
-                stock = self.stocks[code]
-                if not stock["ipo_date"]:
-                    continue
-                
-                expected = self._expected_trading_days(code)
-                if expected == 0:
-                    continue
-
-                row = self.conn.execute(
-                    "SELECT COUNT(DISTINCT date) FROM all_stock_daily "
-                    "WHERE code = ? AND adjustflag = ?",
-                    (code, adjustflag)
-                ).fetchone()
-                actual = row[0] if row else 0
-
-                if actual == 0:
-                    stats["zero_data"] += 1
-                    result["low_coverage_stocks"].append({
-                        "code": code,
-                        "code_name": stock["code_name"],
-                        "ipo_date": stock["ipo_date"],
-                        "out_date": stock["out_date"],
-                        "status": stock["status"],
-                        "adjustflag": adjustflag,
-                        "expected_days": expected,
-                        "actual_days": 0,
-                        "coverage": 0.0,
-                    })
-                else:
-                    coverage = actual / expected
-                    if coverage >= 1.0:
-                        stats["fully_covered"] += 1
-                    elif coverage >= 0.95:
-                        stats["above_95"] += 1
-                    elif coverage >= 0.80:
-                        stats["between_80_95"] += 1
-                        result["low_coverage_stocks"].append({
-                            "code": code,
-                            "code_name": stock["code_name"],
-                            "ipo_date": stock["ipo_date"],
-                            "out_date": stock["out_date"],
-                            "status": stock["status"],
-                            "adjustflag": adjustflag,
-                            "expected_days": expected,
-                            "actual_days": actual,
-                            "coverage": coverage,
-                        })
-                    else:
-                        stats["below_80"] += 1
-                        result["low_coverage_stocks"].append({
-                            "code": code,
-                            "code_name": stock["code_name"],
-                            "ipo_date": stock["ipo_date"],
-                            "out_date": stock["out_date"],
-                            "status": stock["status"],
-                            "adjustflag": adjustflag,
-                            "expected_days": expected,
-                            "actual_days": actual,
-                            "coverage": coverage,
-                        })
-
-            result["daily"][f"adjustflag_{adjustflag}"] = stats
-
-        for kline_type, table_name in [("weekly", "all_stock_weekly"), ("monthly", "all_stock_monthly")]:
-            stats = {"fully_covered": 0, "above_95": 0, "between_80_95": 0, "below_80": 0, "zero_data": 0}
-            result[kline_type] = stats
+        for freq, table in [("daily", "all_stock_daily"),
+                            ("weekly", "all_stock_weekly"),
+                            ("monthly", "all_stock_monthly")]:
+            coverage, low = self._check_coverage(table, freq, codes)
+            result[freq] = coverage
+            result["low_coverage_stocks"].extend(low)
 
         return result
 
@@ -300,8 +336,9 @@ class DataIntegrityChecker:
                 continue
 
             effective_end = self._effective_end(stock)
+            effective_start = self._effective_start(stock)
             
-            expected_dates = set(d for d in self.trading_days if stock["ipo_date"] <= d <= effective_end)
+            expected_dates = set(d for d in self.trading_days if effective_start <= d <= effective_end)
             
             rows = self.conn.execute(
                 "SELECT DISTINCT date FROM all_stock_daily WHERE code = ? AND adjustflag = 3",
@@ -334,6 +371,39 @@ class DataIntegrityChecker:
                     "missing_recent_days": 0,
                     "missing_dates": missing_dates,
                 })
+
+        for freq, table in [("weekly", "all_stock_weekly"), ("monthly", "all_stock_monthly")]:
+            for code in codes:
+                stock = self.stocks[code]
+                if not stock["ipo_date"]:
+                    continue
+
+                effective_end = self._effective_end(stock)
+                effective_start = self._effective_start(stock)
+                expected = {self._period_key(d, freq) for d in self.trading_days
+                            if effective_start <= d <= effective_end}
+
+                rows = self.conn.execute(
+                    f"SELECT DISTINCT date FROM {table} WHERE code = ? AND adjustflag = 3",
+                    (code,)
+                ).fetchall()
+                actual = {self._period_key(r[0], freq) for r in rows}
+
+                missing = sorted(expected - actual)
+                if missing:
+                    result[freq].append({
+                        "code": code,
+                        "code_name": stock["code_name"],
+                        "freq": freq,
+                        "ipo_date": stock["ipo_date"],
+                        "out_date": stock["out_date"],
+                        "status": stock["status"],
+                        "adjustflag": 3,
+                        "expected_periods": len(expected),
+                        "actual_periods": len(actual),
+                        "missing_periods": missing,
+                        "missing_count": len(missing),
+                    })
 
         for code in codes:
             stock = self.stocks[code]
@@ -483,6 +553,8 @@ class DataIntegrityChecker:
 
         for index_code in INDEX_CODES:
             start = index_data_start.get(index_code, "2006-01-01")
+            if self.start_date:
+                start = max(start, self.start_date)
             expected_dates = set(d for d in self.trading_days if start <= d <= self.expected_cutoff)
 
             rows = self.conn.execute(
@@ -509,6 +581,37 @@ class DataIntegrityChecker:
                     "missing_recent_days": missing_recent,
                     "missing_dates": missing_dates,
                 })
+
+        for freq, table, key in [("weekly", "index_weekly", "weekly_gaps"),
+                                 ("monthly", "index_monthly", "monthly_gaps")]:
+            for index_code in INDEX_CODES:
+                start = index_data_start.get(index_code, "2006-01-01")
+                if self.start_date:
+                    start = max(start, self.start_date)
+                expected = {self._period_key(d, freq) for d in self.trading_days
+                            if start <= d <= self.expected_cutoff}
+
+                rows = self.conn.execute(
+                    f"SELECT DISTINCT date FROM {table} WHERE code = ? AND adjustflag = 3",
+                    (index_code,)
+                ).fetchall()
+                actual = {self._period_key(r[0], freq) for r in rows}
+
+                missing = sorted(expected - actual)
+                if missing:
+                    latest_row = self.conn.execute(
+                        f"SELECT MAX(date) FROM {table} WHERE code = ? AND adjustflag = 3",
+                        (index_code,)
+                    ).fetchone()
+                    latest_date = latest_row[0] if latest_row and latest_row[0] else None
+                    result[key].append({
+                        "code": index_code,
+                        "freq": freq,
+                        "latest_data_date": latest_date,
+                        "expected_cutoff": self.expected_cutoff,
+                        "missing_periods": missing,
+                        "missing_count": len(missing),
+                    })
 
         return result
 
@@ -768,11 +871,14 @@ class DataIntegrityChecker:
         lines.append("三、K线数据覆盖率 (L2)")
         lines.append("=" * 80)
         lines.append("")
-        lines.append("【日K线覆盖率】")
-        for adj in ["adjustflag_1", "adjustflag_2", "adjustflag_3"]:
-            stats = l2["daily"].get(adj, {})
-            lines.append(f"  {adj}: 完全覆盖 {stats.get('fully_covered', 0)}, >=95% {stats.get('above_95', 0)}, <80% {stats.get('below_80', 0)}")
-        lines.append("")
+        freq_names = {"daily": "日K线", "weekly": "周K线", "monthly": "月K线"}
+        for freq, name in freq_names.items():
+            lines.append(f"【{name}覆盖率】")
+            for adj in ["adjustflag_1", "adjustflag_2", "adjustflag_3"]:
+                stats = l2[freq].get(adj, {})
+                lines.append(f"  {adj}: 完全覆盖 {stats.get('fully_covered', 0)}, "
+                             f">=95% {stats.get('above_95', 0)}, <80% {stats.get('below_80', 0)}")
+            lines.append("")
         return lines
 
     def _format_L3_text(self, l3: dict) -> list[str]:
@@ -783,15 +889,24 @@ class DataIntegrityChecker:
         lines.append("=" * 80)
         lines.append("")
         lines.append(f"【空洞统计】")
-        lines.append(f"  • 存在空洞的股票: {l3['stocks_with_gaps']} 只")
-        lines.append(f"  • 总缺失交易日:   {l3['total_missing_days']:,} 天")
+        lines.append(f"  • 日线存在空洞的股票: {l3['stocks_with_gaps']} 只")
+        lines.append(f"  • 日线总缺失交易日:   {l3['total_missing_days']:,} 天")
+        lines.append(f"  • 周线存在空洞的股票: {len(l3['weekly'])} 只, 缺失 {sum(g['missing_count'] for g in l3['weekly']):,} 周")
+        lines.append(f"  • 月线存在空洞的股票: {len(l3['monthly'])} 只, 缺失 {sum(g['missing_count'] for g in l3['monthly']):,} 月")
         lines.append("")
         if l3["daily"]:
-            lines.append("【缺失最严重的股票 (前10)】")
+            lines.append("【日线缺失最严重的股票 (前10)】")
             sorted_gaps = sorted(l3["daily"], key=lambda x: len(x["missing_dates"]), reverse=True)[:10]
             for gap in sorted_gaps:
                 lines.append(f"  • {gap['code']} ({gap['code_name']}): 缺失 {len(gap['missing_dates'])} 天")
             lines.append("")
+        for freq, name in [("weekly", "周线"), ("monthly", "月线")]:
+            if l3[freq]:
+                lines.append(f"【{name}缺失最严重的股票 (前10)】")
+                sorted_gaps = sorted(l3[freq], key=lambda x: x["missing_count"], reverse=True)[:10]
+                for gap in sorted_gaps:
+                    lines.append(f"  • {gap['code']} ({gap['code_name']}): 缺失 {gap['missing_count']} 期")
+                lines.append("")
         return lines
 
     def _format_L4_text(self, l4: dict) -> list[str]:
@@ -827,11 +942,15 @@ class DataIntegrityChecker:
         lines.append("七、指数K线 (L6)")
         lines.append("=" * 80)
         lines.append("")
-        if l6["daily_gaps"]:
-            lines.append("【存在空洞的指数】")
-            for gap in l6["daily_gaps"]:
-                lines.append(f"  • {gap['code']}: 缺失 {len(gap['missing_dates'])} 天")
-        else:
+        for key, name, unit in [("daily_gaps", "日线", "天"), ("weekly_gaps", "周线", "周"), ("monthly_gaps", "月线", "月")]:
+            gaps = l6[key]
+            if gaps:
+                lines.append(f"【存在{name}空洞的指数】")
+                for gap in gaps:
+                    cnt = len(gap.get("missing_dates")) if key == "daily_gaps" else gap["missing_count"]
+                    lines.append(f"  • {gap['code']}: 缺失 {cnt} {unit}")
+                lines.append("")
+        if not (l6["daily_gaps"] or l6["weekly_gaps"] or l6["monthly_gaps"]):
             lines.append("  ✅ 所有指数数据完整")
         lines.append("")
         return lines
@@ -897,6 +1016,7 @@ class DataIntegrityChecker:
 def main():
     parser = argparse.ArgumentParser(description="BaoStock 数据完整性校验")
     parser.add_argument("--date", type=str, help="校验基准日 (YYYY-MM-DD)，默认为今天")
+    parser.add_argument("--start", type=str, help="K线检查起始日 (YYYY-MM-DD)，仅作用于 L2/L3/L6")
     parser.add_argument("--level", type=int, action="append", help="仅检查特定层级 (1-8)，可多次指定")
     parser.add_argument("--code", type=str, help="只检查指定股票代码")
     parser.add_argument("--output", type=str, default="data/integrity_report", help="输出文件基础路径")
@@ -912,7 +1032,8 @@ def main():
     print(f"  数据库: {DB_PATH}")
     print()
 
-    with DataIntegrityChecker(DB_PATH, check_date=args.date, codes=codes) as checker:
+    with DataIntegrityChecker(DB_PATH, check_date=args.date, codes=codes,
+                              start_date=args.start) as checker:
         report = checker.run_all(levels=args.level)
 
         if args.json_only:

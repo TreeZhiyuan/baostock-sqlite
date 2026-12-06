@@ -33,6 +33,23 @@ class BlacklistedError(Exception):
     """
 
 
+class _EmptyResultSet:
+    """占位空结果集:用于跳过非法请求(如 start_date > end_date)而不打服务器。
+
+    提供与 BaoStock 结果集一致的消费接口(error_code/next/get_row_data),
+    使 fetch_all_rows 按 0 行成功处理,既不浪费重试次数也不消耗每日配额。
+    """
+
+    error_code = "0"
+    error_msg = "skipped: invalid (inverted) date range"
+
+    def next(self) -> bool:
+        return False
+
+    def get_row_data(self) -> list:
+        return []
+
+
 class _ApiResultWrapper:
     """Wraps a BaoStock result set to log row count when fully consumed."""
 
@@ -396,6 +413,21 @@ class BaseDownloader:
     def query_with_retry(
         self, query_func, max_retries: int = 3, sleep_base: int = 2, **kwargs
     ):
+        # 最后防线:start_date 晚于 end_date 是非法请求,BaoStock 会返回 10004009,
+        # 重试必然同样失败。直接跳过,避免白耗 max_retries 次重试与每日配额。
+        start_date = kwargs.get("start_date")
+        end_date = kwargs.get("end_date")
+        if (
+            isinstance(start_date, str)
+            and isinstance(end_date, str)
+            and start_date
+            and end_date
+            and start_date > end_date
+        ):
+            self.logger.warning(
+                f"跳过倒置日期请求 start_date={start_date} > end_date={end_date}: {kwargs}"
+            )
+            return _EmptyResultSet()
         for attempt in range(max_retries):
             try:
                 self.ensure_login()
