@@ -36,6 +36,7 @@ class KlineDownloader(BaseDownloader):
         total_rows = 0
         desc = f"{table} (adj={adjustflag})"
         skipping = bool(resume_from)
+        failed_codes: list[str] = []
         batch_size = get_batch_size()
         batch_sleep = get_batch_sleep()
         date_idx = fields.split(",").index("date")
@@ -107,15 +108,22 @@ class KlineDownloader(BaseDownloader):
                     }
                     continue
 
-                rs = self.query_with_retry(
-                    bs.query_history_k_data_plus,
-                    code=code,
-                    fields=fields,
-                    start_date=actual_start,
-                    end_date=end_date,
-                    frequency=frequency,
-                    adjustflag=str(adjustflag),
-                )
+                try:
+                    rs = self.query_with_retry(
+                        bs.query_history_k_data_plus,
+                        code=code,
+                        fields=fields,
+                        start_date=actual_start,
+                        end_date=end_date,
+                        frequency=frequency,
+                        adjustflag=str(adjustflag),
+                    )
+                except RuntimeError as e:
+                    # 单只标的查询失败（服务端抖动/超时）不得掀翻整趟下载。
+                    # 跳过该标的继续；不推进 checkpoint，下一趟会从它之前的位置重试。
+                    failed_codes.append(code)
+                    self.logger.warning(f"跳过 {code}（查询失败，下趟重试）: {e}")
+                    continue
                 rows = fetch_all_rows(rs)
                 new = self.count_new_by_date(rows, date_idx, last)
                 self.new_rows += new
@@ -148,6 +156,13 @@ class KlineDownloader(BaseDownloader):
                 total_rows += len(df)
             # 缺口 G:空批也必须执行批间睡眠,否则 200 个重查询背靠背发出
             time.sleep(batch_sleep)
+
+        if failed_codes:
+            self.logger.warning(
+                f"{table} (adj={adjustflag}): {len(failed_codes)} 只标的查询失败已跳过，"
+                f"下趟重试: {failed_codes[:20]}"
+                + (" ..." if len(failed_codes) > 20 else "")
+            )
 
         return total_rows
 

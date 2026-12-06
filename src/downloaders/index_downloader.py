@@ -30,6 +30,7 @@ class IndexDownloader(BaseDownloader):
         date_idx = INDEX_DAILY_FIELDS.split(",").index("date")
         total_rows = 0
         batch_sleep = get_batch_sleep()
+        failed_codes: list[str] = []
         for code in tqdm(codes, desc="Index daily"):
             if self._interrupted:
                 break
@@ -40,14 +41,21 @@ class IndexDownloader(BaseDownloader):
             if end_date is not None and last and last >= end_date:
                 continue
             actual_start = max(start_date, last) if last else start_date
-            rs = self.query_with_retry(
-                bs.query_history_k_data_plus,
-                code=code,
-                fields=INDEX_DAILY_FIELDS,
-                start_date=actual_start,
-                end_date=end_date,
-                frequency="d",
-            )
+            try:
+                rs = self.query_with_retry(
+                    bs.query_history_k_data_plus,
+                    code=code,
+                    fields=INDEX_DAILY_FIELDS,
+                    start_date=actual_start,
+                    end_date=end_date,
+                    frequency="d",
+                )
+            except RuntimeError as e:
+                # 单只指数查询失败（服务端抖动/超时）不得掀翻整趟下载：跳过继续，
+                # 不 mark_probed，下一趟仍会重试。
+                failed_codes.append(code)
+                self.logger.warning(f"跳过指数 {code}（日线查询失败，下趟重试）: {e}")
+                continue
             rows = fetch_all_rows(rs)
             new = self.count_new_by_date(rows, date_idx, last)
             self.new_rows += new
@@ -60,6 +68,10 @@ class IndexDownloader(BaseDownloader):
             self.save_df(df, "index_daily", if_exists="upsert")
             total_rows += len(df)
             time.sleep(batch_sleep)
+        if failed_codes:
+            self.logger.warning(
+                f"index_daily: {len(failed_codes)} 只指数查询失败已跳过，下趟重试: {failed_codes}"
+            )
         return total_rows
 
     def download_index_weekly(
@@ -76,6 +88,7 @@ class IndexDownloader(BaseDownloader):
         date_idx = INDEX_WEEKLY_MONTHLY_FIELDS.split(",").index("date")
         total_rows = 0
         batch_sleep = get_batch_sleep()
+        failed_codes: list[str] = []
         for code in tqdm(codes, desc="Index weekly"):
             if self._interrupted:
                 break
@@ -86,14 +99,19 @@ class IndexDownloader(BaseDownloader):
             if end_date is not None and last and last >= end_date:
                 continue
             actual_start = max(start_date, last) if last else start_date
-            rs = self.query_with_retry(
-                bs.query_history_k_data_plus,
-                code=code,
-                fields=INDEX_WEEKLY_MONTHLY_FIELDS,
-                start_date=actual_start,
-                end_date=end_date,
-                frequency="w",
-            )
+            try:
+                rs = self.query_with_retry(
+                    bs.query_history_k_data_plus,
+                    code=code,
+                    fields=INDEX_WEEKLY_MONTHLY_FIELDS,
+                    start_date=actual_start,
+                    end_date=end_date,
+                    frequency="w",
+                )
+            except RuntimeError as e:
+                failed_codes.append(code)
+                self.logger.warning(f"跳过指数 {code}（周线查询失败，下趟重试）: {e}")
+                continue
             rows = fetch_all_rows(rs)
             new = self.count_new_by_date(rows, date_idx, last)
             self.new_rows += new
@@ -106,6 +124,10 @@ class IndexDownloader(BaseDownloader):
             self.save_df(df, "index_weekly", if_exists="upsert")
             total_rows += len(df)
             time.sleep(batch_sleep)
+        if failed_codes:
+            self.logger.warning(
+                f"index_weekly: {len(failed_codes)} 只指数查询失败已跳过，下趟重试: {failed_codes}"
+            )
         return total_rows
 
     def download_index_monthly(
@@ -122,6 +144,7 @@ class IndexDownloader(BaseDownloader):
         date_idx = INDEX_WEEKLY_MONTHLY_FIELDS.split(",").index("date")
         total_rows = 0
         batch_sleep = get_batch_sleep()
+        failed_codes: list[str] = []
         for code in tqdm(codes, desc="Index monthly"):
             if self._interrupted:
                 break
@@ -132,14 +155,19 @@ class IndexDownloader(BaseDownloader):
             if end_date is not None and last and last >= end_date:
                 continue
             actual_start = max(start_date, last) if last else start_date
-            rs = self.query_with_retry(
-                bs.query_history_k_data_plus,
-                code=code,
-                fields=INDEX_WEEKLY_MONTHLY_FIELDS,
-                start_date=actual_start,
-                end_date=end_date,
-                frequency="m",
-            )
+            try:
+                rs = self.query_with_retry(
+                    bs.query_history_k_data_plus,
+                    code=code,
+                    fields=INDEX_WEEKLY_MONTHLY_FIELDS,
+                    start_date=actual_start,
+                    end_date=end_date,
+                    frequency="m",
+                )
+            except RuntimeError as e:
+                failed_codes.append(code)
+                self.logger.warning(f"跳过指数 {code}（月线查询失败，下趟重试）: {e}")
+                continue
             rows = fetch_all_rows(rs)
             new = self.count_new_by_date(rows, date_idx, last)
             self.new_rows += new
@@ -152,6 +180,10 @@ class IndexDownloader(BaseDownloader):
             self.save_df(df, "index_monthly", if_exists="upsert")
             total_rows += len(df)
             time.sleep(batch_sleep)
+        if failed_codes:
+            self.logger.warning(
+                f"index_monthly: {len(failed_codes)} 只指数查询失败已跳过，下趟重试: {failed_codes}"
+            )
         return total_rows
 
     def download_all_index(

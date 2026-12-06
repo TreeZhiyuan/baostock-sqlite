@@ -29,6 +29,7 @@
 from __future__ import annotations
 
 import argparse
+import os
 import sqlite3
 import subprocess
 import sys
@@ -71,6 +72,11 @@ def run_script(python: str, script: str, *args: str) -> int:
     print(f"[cmd] {' '.join(cmd)}")
     print(f"[log] {log_file}")
 
+    # 子进程 stdout 是管道，Python 默认按 locale(cp936) 编码写出；父进程按 utf-8
+    # 读入 → 中文全变乱码（error_msg 彻底不可读）。强制子进程以 utf-8 输出。
+    env = dict(os.environ)
+    env["PYTHONIOENCODING"] = "utf-8"
+
     with log_file.open("a", encoding="utf-8") as f:
         f.write(f"[{ts}] START: {script} {' '.join(args)}\n")
         proc = subprocess.Popen(
@@ -81,6 +87,7 @@ def run_script(python: str, script: str, *args: str) -> int:
             text=True,
             encoding="utf-8",
             errors="replace",
+            env=env,
         )
         assert proc.stdout is not None
         for line in proc.stdout:

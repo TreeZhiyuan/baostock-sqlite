@@ -411,7 +411,7 @@ class BaseDownloader:
         return data_list
 
     def query_with_retry(
-        self, query_func, max_retries: int = 3, sleep_base: int = 2, **kwargs
+        self, query_func, max_retries: int = 5, sleep_base: int = 2, **kwargs
     ):
         # 最后防线:start_date 晚于 end_date 是非法请求,BaoStock 会返回 10004009,
         # 重试必然同样失败。直接跳过,避免白耗 max_retries 次重试与每日配额。
@@ -428,6 +428,8 @@ class BaseDownloader:
                 f"跳过倒置日期请求 start_date={start_date} > end_date={end_date}: {kwargs}"
             )
             return _EmptyResultSet()
+        # 记录最后一次失败原因，最终异常里带上，否则只能翻日志才能定位
+        last_error: str | None = None
         for attempt in range(max_retries):
             try:
                 self.ensure_login()
@@ -452,6 +454,7 @@ class BaseDownloader:
                     # 组件 3 熔断:首个 10001011 即止,不进通用重试
                     self._raise_blacklisted("query", f"{func_name} {params}")
                 msg = rs.error_msg.lower()
+                last_error = f"{rs.error_code} {rs.error_msg}"
                 if "session" in msg or "网络" in msg or "未登录" in msg:
                     # 指数退避：3s, 6s, 12s... 避免快速 logout/login 循环
                     relogin_wait = sleep_base * (2 ** attempt)
@@ -474,6 +477,7 @@ class BaseDownloader:
                 )
             except json.JSONDecodeError as e:
                 # 服务端数据损坏（如业绩预告未转义中文引号），重试必然同样失败，直接放弃
+                last_error = f"JSONDecodeError: {e}"
                 self.logger.warning(
                     f"Malformed JSON response, skipping retry (attempt {attempt + 1}): {e}"
                 )
@@ -482,6 +486,7 @@ class BaseDownloader:
                 # 熔断必须穿透:既不重试,也不被通用异常分支吞掉
                 raise
             except Exception as e:
+                last_error = f"{type(e).__name__}: {e}"
                 self.logger.warning(f"Query exception (attempt {attempt + 1}): {e}")
 
             if attempt < max_retries - 1:
@@ -489,7 +494,10 @@ class BaseDownloader:
                 self.logger.info(f"Retrying in {sleep_time}s...")
                 time.sleep(sleep_time)
 
-        raise RuntimeError(f"Query failed after {max_retries} attempts: {kwargs}")
+        detail = f" | last_error={last_error}" if last_error else ""
+        raise RuntimeError(
+            f"Query failed after {max_retries} attempts: {kwargs}{detail}"
+        )
 
     def save_df(self, df: pd.DataFrame, table: str, if_exists: str = "append"):
         if df.empty:

@@ -73,18 +73,25 @@ class DataIntegrityChecker:
         self.latest_trading_day = self.trading_days[-1] if self.trading_days else None
 
     def _load_stock_basic(self):
-        """加载股票基础信息到内存"""
+        """加载股票基础信息到内存。
+
+        仅加载普通股票(type=1),排除 ETF(type=5)、指数(2)、可转债(4)等。
+        ETF 无季频财报,L4 财务覆盖率无需关注;口径与下载端
+        FinancialDownloader.exclude_etf_codes 一致。
+        type 列在库中既有 TEXT('1')(pandas 首建) 又有 INTEGER(1) 的可能,
+        故用 CAST(type AS INTEGER)=1 兼容两种形态。
+        """
         if self.codes:
             placeholders = ",".join("?" for _ in self.codes)
             rows = self.conn.execute(
                 f"SELECT code, code_name, ipo_date, out_date, type, status "
-                f"FROM stock_basic WHERE type = 1 AND code IN ({placeholders})",
+                f"FROM stock_basic WHERE CAST(type AS INTEGER) = 1 AND code IN ({placeholders})",
                 tuple(self.codes)
             ).fetchall()
         else:
             rows = self.conn.execute(
                 "SELECT code, code_name, ipo_date, out_date, type, status "
-                "FROM stock_basic WHERE type = 1"
+                "FROM stock_basic WHERE CAST(type AS INTEGER) = 1"
             ).fetchall()
         for row in rows:
             self.stocks[row[0]] = {
