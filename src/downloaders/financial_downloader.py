@@ -35,30 +35,11 @@ class FinancialDownloader(BaseDownloader):
         return {row[0]: row[1] for row in rows}
 
     def exclude_etf_codes(self, codes: list[str]) -> list[str]:
-        """剔除 ETF 证券(证券类型 type=5)。
-
-        ETF 没有季频财报(杜邦/现金流/偿债/盈利/营运/成长能力)数据,尝试查询
-        只会白耗每日 API 配额并产生空结果。全量与增量都经 download_all_financial
-        进入,故在此统一过滤。
-
-        type 列在库中既有 TEXT('5')(pandas 首建) 又有 INTEGER(5) 的可能,
-        用 CAST(type AS INTEGER)=5 对两种形态都成立。
-        """
-        if not codes:
-            return codes
-        placeholders = ",".join("?" * len(codes))
-        rows = self.conn.execute(
-            f"SELECT code FROM stock_basic "
-            f"WHERE code IN ({placeholders}) AND CAST(type AS INTEGER) = 5",
+        """剔除 ETF 证券(证券类型 type=5)。逻辑已上移到 BaseDownloader。"""
+        return super().exclude_etf_codes(
             codes,
-        ).fetchall()
-        etf_codes = {row[0] for row in rows}
-        if etf_codes:
-            self.logger.info(
-                f"跳过 {len(etf_codes)} 只 ETF(证券类型 type=5):无季频财报数据,"
-                f"不下载杜邦/现金流/偿债/盈利/营运/成长能力"
-            )
-        return [c for c in codes if c not in etf_codes]
+            reason="无季频财报数据,不下载杜邦/现金流/偿债/盈利/营运/成长能力",
+        )
 
     def _download_quarterly_data(
         self,

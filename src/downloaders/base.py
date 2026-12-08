@@ -671,3 +671,29 @@ class BaseDownloader:
             "SELECT code, ipo_date, out_date FROM stock_basic"
         ).fetchall()
         return {row[0]: (row[1], row[2]) for row in rows}
+
+    def exclude_etf_codes(self, codes: list[str], reason: str = "") -> list[str]:
+        """剔除 ETF 证券(证券类型 type=5)。
+
+        ETF 没有季频财报(杜邦/现金流/偿债/盈利/营运/成长能力)数据,也没有
+        业绩快报(performance_express)和业绩预告(forecast_report)数据,尝试
+        查询只会白耗每日 API 配额并产生空结果。
+
+        type 列在库中既有 TEXT('5')(pandas 首建) 又有 INTEGER(5) 的可能,
+        用 CAST(type AS INTEGER)=5 对两种形态都成立。
+        """
+        if not codes:
+            return codes
+        placeholders = ",".join("?" * len(codes))
+        rows = self.conn.execute(
+            f"SELECT code FROM stock_basic "
+            f"WHERE code IN ({placeholders}) AND CAST(type AS INTEGER) = 5",
+            codes,
+        ).fetchall()
+        etf_codes = {row[0] for row in rows}
+        if etf_codes:
+            detail = reason or "无季频财报/业绩快报/业绩预告数据"
+            self.logger.info(
+                f"跳过 {len(etf_codes)} 只 ETF(证券类型 type=5):{detail}"
+            )
+        return [c for c in codes if c not in etf_codes]

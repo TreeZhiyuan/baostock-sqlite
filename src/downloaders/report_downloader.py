@@ -132,6 +132,10 @@ class ReportDownloader(BaseDownloader):
         start_date: str | None = None,
         end_date: str | None = None,
     ) -> dict[str, int]:
+        codes = self.exclude_etf_codes(
+            codes,
+            reason="无业绩快报/业绩预告数据,不下载 performance_express / forecast_report",
+        )
         return {
             "performance_express": self.download_performance_express(codes, start_date, end_date),
             "forecast_report": self.download_forecast_report(codes, start_date, end_date),
