@@ -148,6 +148,97 @@ WHERE code IN (SELECT code FROM stock_basic WHERE CAST(type AS INTEGER) = 5);
 
 ---
 
+## 待办 4：为 K 线 `code + adjustflag` 查询添加复合索引（L2/L3 主瓶颈）
+
+### 现象与证据
+
+K 线表主键为 `PRIMARY KEY(code, date, adjustflag)`，而完整性检查的 L2/L3 查询条件为 `WHERE code=? AND adjustflag=?`（`_actual_periods()`、`check_L3_kline_gaps()` 中的 `DISTINCT date` / `MAX(date)`）。sqlite 只能利用主键前缀 `code`，把该股票 **3 个复权版本的全部行** 都扫一遍并临时排序。
+
+`EXPLAIN QUERY PLAN` 实测：
+
+```text
+SEARCH all_stock_daily USING COVERING INDEX sqlite_autoindex_all_stock_daily_1 (code=?)
+-- 预期：SEARCH ... (code=? AND adjustflag=?)
+```
+
+数据量：`all_stock_daily` 55,638,297 行、`all_stock_weekly` 11,278,257 行、`all_stock_monthly` 2,720,829 行；普通股票 5,568 只。
+
+### 建议方案（DDL，待用户 review 后决定是否启用）
+
+```sql
+CREATE INDEX IF NOT EXISTS idx_daily_code_adj_date   ON all_stock_daily(code, adjustflag, date);
+CREATE INDEX IF NOT EXISTS idx_weekly_code_adj_date  ON all_stock_weekly(code, adjustflag, date);
+CREATE INDEX IF NOT EXISTS idx_monthly_code_adj_date ON all_stock_monthly(code, adjustflag, date);
+```
+
+### 收益与代价
+
+- 收益：索引扫描量降到 1/3；`MAX(date)` 由逐行扫描变为索引定位；`DISTINCT date` 无需临时 B-tree。
+- 代价：日线预计新增约 1.5–2 GB，周线约 300 MB、月线约 80 MB；每日 `INSERT OR REPLACE` 写入成本上升。
+- 备选：磁盘紧张时只建 `WHERE adjustflag = 3` 的部分索引（约 1/3 体积），覆盖 L3 与 L8，但 L2 的 adj 1/2 仍慢。
+- 已有 `idx_daily_code` 与主键前缀重复，新索引建成后可评估清理。
+
+> ⚠️ 55M 行建索引需数分钟并持写锁、WAL 会增长；须在下载窗口外执行，执行前确认无 `download_all.py` / `update_daily.py` 在跑。
+
+---
+
+## 待办 5：为 L8 质量检查添加极小 partial index（消除 5 次全表扫描）
+
+### 现象与证据
+
+`check_L8_data_quality()` 的 5 条检查均对 55M 行 `all_stock_daily` 做全表扫描，实测单条 24–38 秒、合计约 2.5 分钟。而当前命中行数极少：
+
+| 检查条件 | 命中行数 |
+|---|---|
+| `close IS NULL` | 9 |
+| `close <= 0 AND adjustflag = 3` | 0 |
+| `high < low` | 0 |
+| `volume < 0` | 0 |
+| `ABS(pct_chg) > 22` | 14,541 |
+
+### 建议方案（DDL，待用户 review 后决定是否启用）
+
+```sql
+CREATE INDEX IF NOT EXISTS idx_daily_abnormal_pct    ON all_stock_daily(ABS(pct_chg)) WHERE ABS(pct_chg) > 22;
+CREATE INDEX IF NOT EXISTS idx_daily_close_null      ON all_stock_daily(close) WHERE close IS NULL;
+CREATE INDEX IF NOT EXISTS idx_daily_close_nonpos_a3 ON all_stock_daily(close) WHERE adjustflag = 3 AND close <= 0;
+CREATE INDEX IF NOT EXISTS idx_daily_neg_volume      ON all_stock_daily(volume) WHERE volume < 0;
+CREATE INDEX IF NOT EXISTS idx_daily_high_low_inv    ON all_stock_daily(code) WHERE high < low;
+```
+
+### 收益与注意事项
+
+- 已在内存库用 `EXPLAIN QUERY PLAN` 验证：5 条查询全部命中索引（`SEARCH` / `SCAN INDEX`），L8 可从约 2.5 分钟降到秒级。
+- 部分索引只存异常行，体积极小（KB 级）、写入成本近乎为零，可随时执行。
+- 部分索引谓词必须与脚本 WHERE 字面一致；`high < low` 无法用普通 B-tree 索引，但可用部分索引退化为扫描一个空索引。
+- 小表可选项（收益有限）：`trade_dates(is_trading_day, calendar_date)`、`stock_basic(CAST(type AS INTEGER))`、`dividend(divid_operate_date)`。
+
+---
+
+## 待办 6：完整性检查的逻辑层优化（索引解决不了）
+
+### 6.1 L4 约 250 万次点查询
+
+`check_L4_financial()` 对 5,568 只股票 × 约 20 年 × 4 季度 × 6 张财务表逐条 `SELECT COUNT(*)`。这些表主键 `PRIMARY KEY(code, year, quarter)` 已是点查最优，加索引无收益。
+
+建议：每张表一次全表加载，按 `(code, year, quarter)` 建 `set` 在内存比对，把 250 万次 SQL 往返降到 6 次扫描。
+
+### 6.2 `_expected_periods()` 重复计算
+
+L2 中同一 `code + freq` 在每个 `adjustflag` 循环里重复调用（3 倍冗余），每次都全量遍历 13,162 个交易日，约 6.5 亿次 Python 迭代。
+
+建议：按 `(code, freq)` 缓存结果；用 `bisect` 在有序交易日列表上定位 `[start, end]` 区间，避免全量遍历。
+
+### 6.3 L3 `MAX(date)` 重复查询
+
+同一 `code` 在空洞检测和截止日检查中各查一次，应复用首次结果。
+
+### 6.4 `missing_dividend` 恒为空
+
+`check_L5_dividend()` 中 `result["missing_dividend"]` 初始化后从未填充，报告里恒为空数组。需确认是遗漏实现还是有意废弃。
+
+---
+
 ## 附：相关代码位置速查
 
 | 事项 | 文件 | 关键位置 |
@@ -158,3 +249,7 @@ WHERE code IN (SELECT code FROM stock_basic WHERE CAST(type AS INTEGER) = 5);
 | 财务覆盖率检查 | `scripts/check_data_integrity.py` | `check_L4_financial()` |
 | 下载端证券范围 | `config.yaml` | `stocks.filter` |
 | 证券类型定义 | `src/db_manager.py` | `_create_stock_basic()`（1 股票 / 2 指数 / 3 其它 / 4 可转债 / 5 ETF） |
+| L2/L3 K线覆盖与空洞 | `scripts/check_data_integrity.py` | `_actual_periods()`、`_expected_periods()`、`check_L3_kline_gaps()` |
+| L8 质量检查 | `scripts/check_data_integrity.py` | `check_L8_data_quality()` |
+| L5 分红检查 | `scripts/check_data_integrity.py` | `check_L5_dividend()` |
+| 索引创建入口 | `src/db_manager.py` | `_create_all_stock_daily()` 等 `_create_*()`（仅 `IF NOT EXISTS` 创建，无 DROP） |

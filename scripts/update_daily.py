@@ -7,7 +7,12 @@ from datetime import datetime, timedelta
 sys.path.insert(0, str(Path(__file__).parent.parent))
 
 from src.config import DB_PATH, DAILY_SHUTDOWN_TIME
-from src.config_loader import is_download_enabled, get_stock_filter, get_kline_start_date
+from src.config_loader import (
+    is_download_enabled,
+    get_stock_filter,
+    get_kline_start_date,
+    get_financial_start_year,
+)
 from src.db_manager import DBManager
 from src.utils import blacklist
 from src.utils.helpers import run_main_with_report, setup_logging
@@ -195,7 +200,12 @@ def main():
         logger.info(f"Updating dividend data for {current_year}...")
         with DividendDownloader(str(DB_PATH), logger) as dl:
             dl.download_dividend(codes, start_year=current_year, end_year=current_year)
-            dl.download_adjust_factor(codes, start_date=start_date)
+            # 复权因子不能用 K 线的"最近交易日"增量起点：除权事件发生在历史任意
+            # 日期，用 start_date(最近交易日+1) 会永远漏掉历史复权因子(尤其 ETF)。
+            # 这里改为全量起点，_find_stale_adjust_factor 会按 update_time 判 stale，
+            # 只有未刷新/有新除权事件的 code 才真正发请求，不会浪费配额。
+            af_start = f"{get_financial_start_year()}-01-01"
+            dl.download_adjust_factor(codes, start_date=af_start)
     else:
         logger.info("Dividend data is disabled in config. Skipping.")
 
