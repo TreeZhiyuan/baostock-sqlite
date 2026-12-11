@@ -32,6 +32,7 @@ class KlineDownloader(BaseDownloader):
         adjustflag: int = 3,
         resume_from: str | None = None,
         ipo_dates: dict | None = None,
+        unadjustable_etf_codes: set[str] | None = None,
     ) -> int:
         total_rows = 0
         desc = f"{table} (adj={adjustflag})"
@@ -50,6 +51,17 @@ class KlineDownloader(BaseDownloader):
                 if skipping:
                     if code == resume_from:
                         skipping = False
+                    continue
+
+                # BaoStock 对无真实复权因子的 ETF（如 sh.510010）在 adj=1/2 时
+                # 仍只返回 adj=3 的不复权数据；继续请求只会反复 REPLACE 同一批
+                # (code,date,3) 记录，既写不进 adj=1/2 又白耗配额。
+                if adjustflag != 3 and code in (unadjustable_etf_codes or ()):
+                    self._checkpoint_data = {
+                        "table": table,
+                        "adjustflag": adjustflag,
+                        "last_code": code,
+                    }
                     continue
 
                 probe_key = f"{table}|{code}|{adjustflag}"
@@ -176,6 +188,12 @@ class KlineDownloader(BaseDownloader):
             start_date = get_kline_start_date("daily")
         total_rows = 0
         ipo_dates = self.get_stock_ipo_dates()
+        unadjustable = self.get_etf_without_factor_codes(codes)
+        if unadjustable:
+            self.logger.info(
+                f"日线跳过 {len(unadjustable)} 只无真实复权因子的 ETF 的 adj=1/2 请求"
+                "（BaoStock 只返回不复权数据）"
+            )
         for adjustflag in get_kline_adjustflags("daily"):
             self.logger.info(f"Downloading daily K-line (adjustflag={adjustflag})...")
             resume = self._get_resume_code("all_stock_daily", adjustflag, codes)
@@ -189,6 +207,7 @@ class KlineDownloader(BaseDownloader):
                 adjustflag,
                 resume,
                 ipo_dates=ipo_dates,
+                unadjustable_etf_codes=unadjustable,
             )
             if self._interrupted:
                 break
@@ -206,6 +225,12 @@ class KlineDownloader(BaseDownloader):
             start_date = get_kline_start_date("weekly")
         total_rows = 0
         ipo_dates = self.get_stock_ipo_dates()
+        unadjustable = self.get_etf_without_factor_codes(codes)
+        if unadjustable:
+            self.logger.info(
+                f"周线跳过 {len(unadjustable)} 只无真实复权因子的 ETF 的 adj=1/2 请求"
+                "（BaoStock 只返回不复权数据）"
+            )
         for adjustflag in get_kline_adjustflags("weekly"):
             self.logger.info(f"Downloading weekly K-line (adjustflag={adjustflag})...")
             resume = self._get_resume_code("all_stock_weekly", adjustflag, codes)
@@ -219,6 +244,7 @@ class KlineDownloader(BaseDownloader):
                 adjustflag,
                 resume,
                 ipo_dates=ipo_dates,
+                unadjustable_etf_codes=unadjustable,
             )
             if self._interrupted:
                 break
@@ -236,6 +262,12 @@ class KlineDownloader(BaseDownloader):
             start_date = get_kline_start_date("monthly")
         total_rows = 0
         ipo_dates = self.get_stock_ipo_dates()
+        unadjustable = self.get_etf_without_factor_codes(codes)
+        if unadjustable:
+            self.logger.info(
+                f"月线跳过 {len(unadjustable)} 只无真实复权因子的 ETF 的 adj=1/2 请求"
+                "（BaoStock 只返回不复权数据）"
+            )
         for adjustflag in get_kline_adjustflags("monthly"):
             self.logger.info(f"Downloading monthly K-line (adjustflag={adjustflag})...")
             resume = self._get_resume_code("all_stock_monthly", adjustflag, codes)
@@ -249,6 +281,7 @@ class KlineDownloader(BaseDownloader):
                 adjustflag,
                 resume,
                 ipo_dates=ipo_dates,
+                unadjustable_etf_codes=unadjustable,
             )
             if self._interrupted:
                 break

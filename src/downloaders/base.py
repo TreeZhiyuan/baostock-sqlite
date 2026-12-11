@@ -15,6 +15,10 @@ from src.config_loader import (
     get_min_request_interval,
 )
 from src.utils import blacklist
+from src.utils.adjust import (
+    get_etf_codes as _get_etf_codes,
+    get_etf_without_factor_codes as _get_etf_without_factor_codes,
+)
 
 
 def is_past_shutdown_time() -> bool:
@@ -672,6 +676,16 @@ class BaseDownloader:
         ).fetchall()
         return {row[0]: (row[1], row[2]) for row in rows}
 
+    def get_etf_codes(self, codes: list[str] | None = None) -> set[str]:
+        """返回 ETF/基金(type=5) 代码集合。"""
+        return _get_etf_codes(self.conn, codes)
+
+    def get_etf_without_factor_codes(
+        self, codes: list[str] | None = None
+    ) -> set[str]:
+        """返回无真实复权因子的 ETF；BaoStock 对其 adj=1/2 只会返回不复权数据。"""
+        return _get_etf_without_factor_codes(self.conn, codes)
+
     def exclude_etf_codes(self, codes: list[str], reason: str = "") -> list[str]:
         """剔除 ETF 证券(证券类型 type=5)。
 
@@ -684,13 +698,7 @@ class BaseDownloader:
         """
         if not codes:
             return codes
-        placeholders = ",".join("?" * len(codes))
-        rows = self.conn.execute(
-            f"SELECT code FROM stock_basic "
-            f"WHERE code IN ({placeholders}) AND CAST(type AS INTEGER) = 5",
-            codes,
-        ).fetchall()
-        etf_codes = {row[0] for row in rows}
+        etf_codes = self.get_etf_codes(codes)
         if etf_codes:
             detail = reason or "无季频财报/业绩快报/业绩预告数据"
             self.logger.info(

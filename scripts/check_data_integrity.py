@@ -26,6 +26,8 @@ from typing import Any
 sys.path.insert(0, str(Path(__file__).parent.parent))
 
 from src.config import DB_PATH, INDEX_CODES
+from src.config_loader import get_kline_adjustflags
+from src.utils.adjust import get_etf_with_factor_codes
 
 
 class DataIntegrityChecker:
@@ -53,7 +55,13 @@ class DataIntegrityChecker:
         
         self.trading_days: list[str] = []
         self.latest_trading_day: str | None = None
+        # K线检查范围：普通股票(type=1) + ETF(type=5)。
         self.stocks: dict[str, dict] = {}
+        # 普通股票集合：L1 基础统计与 L4 财报检查仍只针对股票。
+        self.equity_codes: set[str] = set()
+        self.etf_codes: set[str] = set()
+        # 有真实复权因子的 ETF 才应期望 adj=1/2；其余仅期望 adj=3。
+        self.etf_with_factor_codes: set[str] = set()
         self.expected_cutoff: str | None = None
         
         self._load_trade_dates()
@@ -73,35 +81,45 @@ class DataIntegrityChecker:
         self.latest_trading_day = self.trading_days[-1] if self.trading_days else None
 
     def _load_stock_basic(self):
-        """加载股票基础信息到内存。
+        """加载 K 线检查范围内的证券基础信息到内存。
 
-        仅加载普通股票(type=1),排除 ETF(type=5)、指数(2)、可转债(4)等。
-        ETF 无季频财报,L4 财务覆盖率无需关注;口径与下载端
-        FinancialDownloader.exclude_etf_codes 一致。
-        type 列在库中既有 TEXT('1')(pandas 首建) 又有 INTEGER(1) 的可能,
-        故用 CAST(type AS INTEGER)=1 兼容两种形态。
+        范围 = 普通股票(type=1) + ETF/基金(type=5)。指数/可转债等不在
+        all_stock_* 表中，仍排除。ETF 无季频财报，L4 财务覆盖率只检查
+        self.equity_codes，口径与 FinancialDownloader.exclude_etf_codes 一致。
+        type 列在库中既有 TEXT('1')(pandas 首建) 又有 INTEGER(1) 的可能，
+        故用 CAST(type AS INTEGER) 兼容两种形态。
         """
         if self.codes:
             placeholders = ",".join("?" for _ in self.codes)
             rows = self.conn.execute(
                 f"SELECT code, code_name, ipo_date, out_date, type, status "
-                f"FROM stock_basic WHERE CAST(type AS INTEGER) = 1 AND code IN ({placeholders})",
+                f"FROM stock_basic WHERE CAST(type AS INTEGER) IN (1, 5) "
+                f"AND code IN ({placeholders})",
                 tuple(self.codes)
             ).fetchall()
         else:
             rows = self.conn.execute(
                 "SELECT code, code_name, ipo_date, out_date, type, status "
-                "FROM stock_basic WHERE CAST(type AS INTEGER) = 1"
+                "FROM stock_basic WHERE CAST(type AS INTEGER) IN (1, 5)"
             ).fetchall()
         for row in rows:
+            sec_type = int(row[4]) if row[4] is not None else None
             self.stocks[row[0]] = {
                 "code": row[0],
                 "code_name": row[1],
                 "ipo_date": row[2],
                 "out_date": row[3],
-                "type": int(row[4]) if row[4] is not None else None,
+                "type": sec_type,
                 "status": int(row[5]) if row[5] is not None else None,
             }
+            if sec_type == 1:
+                self.equity_codes.add(row[0])
+            elif sec_type == 5:
+                self.etf_codes.add(row[0])
+
+        self.etf_with_factor_codes = get_etf_with_factor_codes(
+            self.conn, self.etf_codes
+        )
 
     def _compute_expected_cutoff(self):
         """
@@ -172,24 +190,31 @@ class DataIntegrityChecker:
         return self._expected_periods(code, "daily")
 
     def _check_coverage(self, table: str, freq: str, codes: list[str]) -> tuple[dict, list]:
-        """对单张K线表按三种复权统计覆盖率。
+        """对单张K线表按复权类型统计覆盖率。
 
-        返回 (按复权分组的统计, 低覆盖股票列表)。freq 决定周期口径：
+        返回 (按复权分组的统计, 低覆盖证券列表)。freq 决定周期口径：
         daily 按交易日、weekly 按 ISO 周、monthly 按自然月。
+        无真实复权因子的 ETF 只参与 adjustflag_3 的统计。
         """
-        coverage: dict[str, dict] = {}
+        coverage = {
+            f"adjustflag_{flag}": {
+                "fully_covered": 0, "above_95": 0, "between_80_95": 0,
+                "below_80": 0, "zero_data": 0,
+            }
+            for flag in (1, 2, 3)
+        }
         low: list[dict] = []
-        for adjustflag in [1, 2, 3]:
-            stats = {"fully_covered": 0, "above_95": 0, "between_80_95": 0,
-                     "below_80": 0, "zero_data": 0}
-            for code in codes:
-                stock = self.stocks[code]
-                if not stock["ipo_date"]:
-                    continue
+        for code in codes:
+            stock = self.stocks[code]
+            if not stock["ipo_date"]:
+                continue
 
-                expected = self._expected_periods(code, freq)
-                if expected == 0:
-                    continue
+            expected = self._expected_periods(code, freq)
+            if expected == 0:
+                continue
+
+            for adjustflag in self._expected_adjustflags(code, freq):
+                stats = coverage[f"adjustflag_{adjustflag}"]
                 actual = self._actual_periods(table, code, adjustflag, freq)
 
                 record = {
@@ -222,14 +247,35 @@ class DataIntegrityChecker:
                         stats["below_80"] += 1
                         low.append(record)
 
-            coverage[f"adjustflag_{adjustflag}"] = stats
         return coverage, low
 
     def _get_stock_codes(self) -> list[str]:
-        """获取要检查的股票代码列表"""
+        """获取 K 线检查范围内的代码列表（普通股票 + ETF）。"""
         if self.codes:
             return [code for code in self.codes if code in self.stocks]
         return list(self.stocks.keys())
+
+    def _get_equity_codes(self) -> list[str]:
+        """获取普通股票代码列表（L1 基础统计 / L4 财报检查）。"""
+        if self.codes:
+            return [code for code in self.codes if code in self.equity_codes]
+        return sorted(self.equity_codes)
+
+    def _expected_adjustflags(self, code: str, freq: str) -> list[int]:
+        """按证券类型返回该频率应检查的复权类型。
+
+        无真实复权因子的 ETF 在 BaoStock 侧只有 adj=3 一种有效序列，
+        不应把 adj=1/2 的缺失报成数据空洞。
+        """
+        flags = get_kline_adjustflags(freq)
+        stock = self.stocks.get(code)
+        if (
+            stock
+            and stock.get("type") == 5
+            and code not in self.etf_with_factor_codes
+        ):
+            return [flag for flag in flags if flag == 3]
+        return flags
 
     def check_L1_meta(self) -> dict:
         """L1: 基础表自身完整性"""
@@ -239,9 +285,17 @@ class DataIntegrityChecker:
             "trade_dates_covers_cutoff": False,
             "trading_day_count": len(self.trading_days),
             "trading_day_range": f"{self.trading_days[0]} ~ {self.trading_days[-1]}" if self.trading_days else "",
-            "stock_count": len(self.stocks),
-            "active_stocks": sum(1 for s in self.stocks.values() if s["status"] == 1),
-            "delisted_stocks": sum(1 for s in self.stocks.values() if s["status"] == 0),
+            "stock_count": len(self.equity_codes),
+            "etf_count": len(self.etf_codes),
+            "etf_with_adjust_factor": len(self.etf_with_factor_codes),
+            "active_stocks": sum(
+                1 for code in self.equity_codes
+                if self.stocks[code]["status"] == 1
+            ),
+            "delisted_stocks": sum(
+                1 for code in self.equity_codes
+                if self.stocks[code]["status"] == 0
+            ),
             "ipo_date_missing": 0,
             "out_date_missing": 0,
             "industry_coverage": 0.0,
@@ -261,24 +315,34 @@ class DataIntegrityChecker:
             result["status"] = "warn"
             result["issues"].append(f"交易日数量不足: {len(self.trading_days)} < 8000")
 
-        if len(self.stocks) < 4000:
+        if len(self.equity_codes) < 4000:
             result["status"] = "warn"
-            result["issues"].append(f"股票数量不足: {len(self.stocks)} < 4000")
+            result["issues"].append(f"股票数量不足: {len(self.equity_codes)} < 4000")
 
-        ipo_missing = sum(1 for s in self.stocks.values() if not s["ipo_date"])
+        ipo_missing = sum(
+            1 for code in self.equity_codes if not self.stocks[code]["ipo_date"]
+        )
         result["ipo_date_missing"] = ipo_missing
-        if ipo_missing > len(self.stocks) * 0.05:
+        if self.equity_codes and ipo_missing > len(self.equity_codes) * 0.05:
             result["status"] = "warn"
-            result["issues"].append(f"IPO 日期缺失率过高: {ipo_missing}/{len(self.stocks)} ({ipo_missing/len(self.stocks)*100:.1f}%)")
+            result["issues"].append(
+                f"IPO 日期缺失率过高: {ipo_missing}/{len(self.equity_codes)} "
+                f"({ipo_missing/len(self.equity_codes)*100:.1f}%)"
+            )
 
-        out_missing = sum(1 for s in self.stocks.values() if s["status"] == 0 and not s["out_date"])
+        out_missing = sum(
+            1 for code in self.equity_codes
+            if self.stocks[code]["status"] == 0 and not self.stocks[code]["out_date"]
+        )
         result["out_date_missing"] = out_missing
         if out_missing > 0:
             result["issues"].append(f"退市股票缺少退市日期: {out_missing} 只")
 
         try:
             industry_count = self.conn.execute("SELECT COUNT(DISTINCT code) FROM stock_industry").fetchone()[0]
-            result["industry_coverage"] = industry_count / len(self.stocks) if self.stocks else 0
+            result["industry_coverage"] = (
+                industry_count / len(self.equity_codes) if self.equity_codes else 0
+            )
             if result["industry_coverage"] < 0.9:
                 result["issues"].append(f"行业分类覆盖率不足: {result['industry_coverage']*100:.1f}%")
         except Exception:
@@ -443,13 +507,13 @@ class DataIntegrityChecker:
         return result
 
     def check_L4_financial(self) -> dict:
-        """L4: 财务数据覆盖率"""
+        """L4: 财务数据覆盖率（ETF 无季频财报，不参与检查）"""
         result = {
             "tables": {},
             "cross_table_inconsistency": [],
         }
 
-        codes = self._get_stock_codes()
+        codes = self._get_equity_codes()
         if not codes:
             return result
 
@@ -514,6 +578,8 @@ class DataIntegrityChecker:
         result = {
             "dividend_count": 0,
             "adjust_factor_count": 0,
+            "placeholder_adjust_factor_count": 0,
+            "etf_without_adjust_factor": len(self.etf_codes - self.etf_with_factor_codes),
             "missing_dividend": [],
             "missing_adjust_factor": [],
         }
@@ -523,6 +589,15 @@ class DataIntegrityChecker:
 
         row = self.conn.execute("SELECT COUNT(*) FROM adjust_factor").fetchone()
         result["adjust_factor_count"] = row[0] if row else 0
+
+        try:
+            row = self.conn.execute(
+                "SELECT COUNT(*) FROM adjust_factor "
+                "WHERE divid_operate_date = '9999-01-01'"
+            ).fetchone()
+            result["placeholder_adjust_factor_count"] = row[0] if row else 0
+        except sqlite3.OperationalError:
+            pass
 
         rows = self.conn.execute("""
             SELECT d.code, d.divid_operate_date, d.year, d.year_type
@@ -711,9 +786,17 @@ class DataIntegrityChecker:
             "db_path": str(self.db_path),
             "db_size_mb": round(self.db_path.stat().st_size / 1024 / 1024, 2) if self.db_path.exists() else 0,
             "summary": {
-                "total_stocks": len(self.stocks),
-                "active_stocks": sum(1 for s in self.stocks.values() if s["status"] == 1),
-                "delisted_stocks": sum(1 for s in self.stocks.values() if s["status"] == 0),
+                "total_stocks": len(self.equity_codes),
+                "etf_count": len(self.etf_codes),
+                "etf_with_adjust_factor": len(self.etf_with_factor_codes),
+                "active_stocks": sum(
+                    1 for code in self.equity_codes
+                    if self.stocks[code]["status"] == 1
+                ),
+                "delisted_stocks": sum(
+                    1 for code in self.equity_codes
+                    if self.stocks[code]["status"] == 0
+                ),
                 "trading_days_covered": f"{self.trading_days[0]} ~ {self.trading_days[-1]}" if self.trading_days else "",
                 "overall_completeness": 0.0,
             },
@@ -789,6 +872,8 @@ class DataIntegrityChecker:
         lines.append(f"  • 股票总数:     {summary['total_stocks']:,} 只")
         lines.append(f"    - 上市中:     {summary['active_stocks']:,} 只")
         lines.append(f"    - 已退市:     {summary['delisted_stocks']:,} 只")
+        lines.append(f"  • ETF 数量:     {summary['etf_count']:,} 只 "
+                     f"(有真实复权因子 {summary['etf_with_adjust_factor']:,} 只)")
         lines.append(f"  • 交易日历:     {summary['trading_days_covered']}")
         lines.append("")
 
@@ -861,6 +946,8 @@ class DataIntegrityChecker:
         lines.append(f"  • 股票总数:     {l1['stock_count']:,} 只")
         lines.append(f"    - 上市中:     {l1['active_stocks']:,} 只")
         lines.append(f"    - 已退市:     {l1['delisted_stocks']:,} 只")
+        lines.append(f"  • ETF 数量:     {l1['etf_count']:,} 只 "
+                     f"(有真实复权因子 {l1['etf_with_adjust_factor']:,} 只)")
         lines.append(f"  • IPO日期缺失:  {l1['ipo_date_missing']} 只")
         lines.append(f"  • 退市日期缺失: {l1['out_date_missing']} 只")
         lines.append("")
@@ -877,6 +964,13 @@ class DataIntegrityChecker:
         lines.append("=" * 80)
         lines.append("三、K线数据覆盖率 (L2)")
         lines.append("=" * 80)
+        lines.append("")
+        stock_flags = get_kline_adjustflags("daily")
+        etf_flags = [flag for flag in stock_flags if flag == 3]
+        lines.append(
+            f"  复权口径: 普通股票 {stock_flags}; "
+            f"无真实复权因子的 ETF 仅 {etf_flags or '[]'}"
+        )
         lines.append("")
         freq_names = {"daily": "日K线", "weekly": "周K线", "monthly": "月K线"}
         for freq, name in freq_names.items():
@@ -937,7 +1031,10 @@ class DataIntegrityChecker:
         lines.append("=" * 80)
         lines.append("")
         lines.append(f"  • 分红数据: {l5['dividend_count']:,} 条")
-        lines.append(f"  • 复权因子: {l5['adjust_factor_count']:,} 条")
+        lines.append(f"  • 复权因子: {l5['adjust_factor_count']:,} 条 "
+                     f"(空结果占位 {l5.get('placeholder_adjust_factor_count', 0):,} 条)")
+        lines.append(f"  • 无真实复权因子的 ETF: {l5.get('etf_without_adjust_factor', 0):,} 只 "
+                     "(K线只按 adjustflag_3 校验)")
         lines.append(f"  • 缺失复权因子: {len(l5['missing_adjust_factor'])} 条")
         lines.append("")
         return lines

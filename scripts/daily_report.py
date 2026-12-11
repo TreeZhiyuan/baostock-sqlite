@@ -25,6 +25,7 @@ from src.utils.email_notifier import load_dotenv, load_email_config, send_email
 from src.utils import blacklist
 from src.utils.quota import record_requests
 from src.config_loader import get_daily_request_limit
+from src.utils.adjust import get_etf_with_factor_codes
 
 # ---------------------------------------------------------------------------
 # Paths
@@ -169,9 +170,14 @@ def count_trading_days_in_range(trading_days, start, end=None):
 
 
 def get_precise_estimates(conn, counts):
+    # K线/分红估算范围包含 ETF(type=5)；财报/业绩类只有普通股票(type=1)。
     stocks = conn.execute(
-        "SELECT code, ipo_date, out_date FROM stock_basic WHERE type = 1"
+        "SELECT code, ipo_date, out_date, type FROM stock_basic "
+        "WHERE CAST(type AS INTEGER) IN (1, 5)"
     ).fetchall()
+    etf_with_factor_codes = get_etf_with_factor_codes(
+        conn, [row[0] for row in stocks]
+    )
 
     # 只统计已发生的交易日（<= 今天）：trade_dates 含年初排定的未来交易日，
     # 计入期望值会虚增总量、拉低进度百分比。
@@ -184,7 +190,10 @@ def get_precise_estimates(conn, counts):
 
     current_year = datetime.now().year
     total_trading_days = len(trading_days)
-    stock_count = len(stocks)
+    equity_count = sum(
+        1 for row in stocks
+        if row[3] is not None and int(row[3]) == 1
+    )
 
     est = {}
 
@@ -195,7 +204,8 @@ def get_precise_estimates(conn, counts):
                                    "balance_data", "cash_flow_data", "dupont_data"]}
     div_total = 0
 
-    for code, ipo, out in stocks:
+    for code, ipo, out, raw_type in stocks:
+        sec_type = int(raw_type) if raw_type is not None else None
         if not ipo:
             continue
         try:
@@ -203,17 +213,24 @@ def get_precise_estimates(conn, counts):
         except (ValueError, IndexError):
             ipo_year = 2007
 
+        flags = (
+            1
+            if sec_type == 5 and code not in etf_with_factor_codes
+            else 3
+        )
         days = count_trading_days_in_range(trading_days, ipo, out)
-        total_daily += days * 3
-        total_weekly += (days // 5) * 3
-        total_monthly += (days // 21) * 3
+        total_daily += days * flags
+        total_weekly += (days // 5) * flags
+        total_monthly += (days // 21) * flags
 
-        fin_start = max(2007, ipo_year)
-        fin_years = current_year - fin_start + 1
-        if fin_years > 0:
-            quarters = fin_years * 4
-            for t in fin_totals:
-                fin_totals[t] += quarters
+        # ETF 没有季频财报，不进入 L4 财务期望值。
+        if sec_type == 1:
+            fin_start = max(2007, ipo_year)
+            fin_years = current_year - fin_start + 1
+            if fin_years > 0:
+                quarters = fin_years * 4
+                for t in fin_totals:
+                    fin_totals[t] += quarters
 
         div_start = max(2007, ipo_year)
         div_years = current_year - div_start + 1
@@ -246,16 +263,16 @@ def get_precise_estimates(conn, counts):
 
     # 如果有实际数据，使用实际平均值估算；否则使用保守估计
     if avg_express and avg_express > 0:
-        est["performance_express"] = int(stock_count * avg_express)
+        est["performance_express"] = int(equity_count * avg_express)
     else:
         # 保守估计：平均 6 条/股票（基于历史数据统计）
-        est["performance_express"] = stock_count * 6
+        est["performance_express"] = equity_count * 6
 
     if avg_forecast and avg_forecast > 0:
-        est["forecast_report"] = int(stock_count * avg_forecast)
+        est["forecast_report"] = int(equity_count * avg_forecast)
     else:
         # 保守估计：平均 6 条/股票
-        est["forecast_report"] = stock_count * 6
+        est["forecast_report"] = equity_count * 6
 
     est["index_daily"] = 8 * total_trading_days
     est["index_weekly"] = 8 * (total_trading_days // 5)
@@ -288,24 +305,40 @@ def get_api_request_estimates(conn, precise_est=None, report_date=None):
         precise_est = get_precise_estimates(conn, {})
 
     stocks = conn.execute(
-        "SELECT code, ipo_date, out_date FROM stock_basic WHERE type = 1"
+        "SELECT code, ipo_date, out_date, type FROM stock_basic "
+        "WHERE CAST(type AS INTEGER) IN (1, 5)"
     ).fetchall()
-    stock_count = len(stocks)
+    etf_with_factor_codes = get_etf_with_factor_codes(
+        conn, [row[0] for row in stocks]
+    )
+    equity_count = sum(
+        1 for row in stocks
+        if row[3] is not None and int(row[3]) == 1
+    )
     ADJUST_FLAGS = 3
 
-    # K线: 1 API call per (stock, frequency, adjustflag), returns all rows for that combo
-    kline_req = stock_count * 3 * ADJUST_FLAGS
+    # K线: 1 API call per (security, frequency, effective adjustflag)。
+    # 无真实复权因子的 ETF 只有 adj=3 一种有效请求。
+    kline_req = sum(
+        (
+            1
+            if row[3] is not None and int(row[3]) == 5
+            and row[0] not in etf_with_factor_codes
+            else ADJUST_FLAGS
+        )
+        for row in stocks
+    ) * 3
 
     # 财务: each (stock, year, quarter) = 1 API request
     fin_tables = ["profit_data", "operation_data", "growth_data",
                   "balance_data", "cash_flow_data", "dupont_data"]
     fin_req = sum(precise_est.get(t, 0) for t in fin_tables)
 
-    # 公司报告: 1 API call per stock (fetches all years in one call)
-    report_req = stock_count * 2
+    # 公司报告: 仅普通股票，1 只 2 次（快报 + 预告）
+    report_req = equity_count * 2
 
-    # 分红: each stock = 1 API request
-    div_req = stock_count
+    # 分红/复权因子: 股票与 ETF 都会查询
+    div_req = len(stocks)
 
     # 指数K线: 8 indices * 3 frequencies * 3 adjustflags
     index_req = 8 * 3 * 3

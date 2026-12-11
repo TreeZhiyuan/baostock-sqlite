@@ -17,6 +17,7 @@ from datetime import date, datetime
 sys.path.insert(0, str(Path(__file__).parent.parent))
 
 from src.config_loader import get_daily_request_limit
+from src.utils.adjust import get_etf_with_factor_codes
 
 DB_PATH = Path(__file__).parent.parent / "data" / "baostock.db"
 
@@ -40,14 +41,32 @@ FINANCIAL_TABLES = [
 
 
 def load_stock_info(conn) -> list[dict]:
+    """加载 K 线/分红范围内的证券：普通股票(type=1) + ETF(type=5)。
+
+    财报和业绩预告只有普通股票，相关估算函数内再按 type 过滤。
+    """
     rows = conn.execute(
         "SELECT code, code_name, ipo_date, out_date, type, status "
-        "FROM stock_basic WHERE type = 1 ORDER BY ipo_date"
+        "FROM stock_basic WHERE CAST(type AS INTEGER) IN (1, 5) ORDER BY ipo_date"
     ).fetchall()
     return [
-        {"code": r[0], "name": r[1], "ipo_date": r[2], "out_date": r[3], "status": r[5]}
+        {
+            "code": r[0], "name": r[1], "ipo_date": r[2], "out_date": r[3],
+            "type": int(r[4]) if r[4] is not None else None, "status": r[5],
+        }
         for r in rows
     ]
+
+
+def _equities(stocks: list[dict]) -> list[dict]:
+    return [s for s in stocks if s["type"] == 1]
+
+
+def _adjustflags_for(stock: dict, etf_with_factor_codes: set[str]) -> int:
+    """单只证券的有效复权类型数量（无真实因子的 ETF 只有 adj=3）。"""
+    if stock["type"] == 5 and stock["code"] not in etf_with_factor_codes:
+        return 1
+    return ADJUST_FLAGS
 
 
 def load_trade_dates(conn) -> list[str]:
@@ -72,7 +91,12 @@ def count_trading_days(trading_days: list[str], start: str, end: str | None) -> 
     return count
 
 
-def estimate_kline(stocks: list[dict], trading_days: list[str]) -> dict[str, int]:
+def estimate_kline(
+    stocks: list[dict],
+    trading_days: list[str],
+    etf_with_factor_codes: set[str] | None = None,
+) -> dict[str, int]:
+    etf_with_factor_codes = etf_with_factor_codes or set()
     total_daily = 0
     total_weekly = 0
     total_monthly = 0
@@ -82,10 +106,11 @@ def estimate_kline(stocks: list[dict], trading_days: list[str]) -> dict[str, int
         if not ipo:
             continue
 
+        flags = _adjustflags_for(stock, etf_with_factor_codes)
         days = count_trading_days(trading_days, ipo, stock["out_date"])
-        total_daily += days * ADJUST_FLAGS
-        total_weekly += (days // 5) * ADJUST_FLAGS
-        total_monthly += (days // 21) * ADJUST_FLAGS
+        total_daily += days * flags
+        total_weekly += (days // 5) * flags
+        total_monthly += (days // 21) * flags
 
     return {
         "all_stock_daily": total_daily,
@@ -98,7 +123,7 @@ def estimate_financial(stocks: list[dict]) -> dict[str, int]:
     current_year = datetime.now().year
     table_rows = {t: 0 for t in FINANCIAL_TABLES}
 
-    for stock in stocks:
+    for stock in _equities(stocks):
         ipo = stock["ipo_date"]
         if not ipo:
             continue
@@ -124,7 +149,7 @@ def estimate_reports(stocks: list[dict]) -> dict[str, int]:
     express_rows = 0
     forecast_rows = 0
 
-    for stock in stocks:
+    for stock in _equities(stocks):
         ipo = stock["ipo_date"]
         if not ipo:
             continue
@@ -220,7 +245,14 @@ def main():
     stocks = load_stock_info(conn)
     trading_days = load_trade_dates(conn)
 
-    print(f"📊 股票数: {len(stocks)}")
+    etf_with_factor_codes = get_etf_with_factor_codes(
+        conn, [s["code"] for s in stocks]
+    )
+    equities = _equities(stocks)
+    etfs = [s for s in stocks if s["type"] == 5]
+
+    print(f"📊 股票数: {len(equities)}")
+    print(f"📊 ETF 数: {len(etfs)} (有真实复权因子 {len(etf_with_factor_codes)} 只)")
     print(f"📅 交易日: {len(trading_days)} ({trading_days[0]} ~ {trading_days[-1]})")
 
     ipo_years = {}
@@ -237,12 +269,12 @@ def main():
         print(f"   {y}: {ipo_years[y]} 只")
     print("   ...")
 
-    delisted = [s for s in stocks if s["out_date"]]
-    print(f"\n   正常上市: {len(stocks) - len(delisted)} 只")
-    print(f"   已退市: {len(delisted)} 只")
+    delisted = [s for s in equities if s["out_date"]]
+    print(f"\n   股票-正常上市: {len(equities) - len(delisted)} 只")
+    print(f"   股票-已退市:   {len(delisted)} 只")
 
     results = {}
-    results.update(estimate_kline(stocks, trading_days))
+    results.update(estimate_kline(stocks, trading_days, etf_with_factor_codes))
     results.update(estimate_minute_kline(stocks, trading_days))
     results.update(estimate_financial(stocks))
     results.update(estimate_reports(stocks))
@@ -295,12 +327,15 @@ def main():
     print(f"  📊 预估总行数: {grand_total:,} 行")
     print(f"{'=' * 80}")
 
-    stock_count = len(stocks)
-    kline_requests = stock_count * 3 * ADJUST_FLAGS
-    minute_requests = stock_count * len(MINUTE_BARS_PER_DAY)
+    kline_per_security = sum(
+        _adjustflags_for(s, etf_with_factor_codes) for s in stocks
+    )
+    stock_count = len(equities)
+    kline_requests = kline_per_security * 3
+    minute_requests = len(stocks) * len(MINUTE_BARS_PER_DAY)
     financial_requests = sum(results[t] for t in FINANCIAL_TABLES)
     report_requests = stock_count * 2
-    div_requests = stock_count
+    div_requests = len(stocks)
     index_requests = INDEX_COUNT * 3 * ADJUST_FLAGS
     macro_requests = 5
     meta_requests = 4
@@ -313,7 +348,7 @@ def main():
 
     print(f"\n🔢 API 请求数估算")
     print(f"{'─' * 70}")
-    print(f"    K 线（日/周/月 × 3 复权）: {kline_requests:>10,} 次")
+    print(f"    K 线（日/周/月 × 有效复权）: {kline_requests:>10,} 次")
     print(f"    分钟线（4 频率）:          {minute_requests:>10,} 次")
     print(f"    财务数据（按 IPO 优化）:   {financial_requests:>10,} 次")
     print(f"    公司报告:                  {report_requests:>10,} 次")

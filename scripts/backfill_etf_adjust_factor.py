@@ -39,17 +39,22 @@ def main():
 
     logger.info(f"补拉完成，新增复权因子行数: {n}")
 
-    # 复核覆盖
+    # 复核覆盖：'9999-01-01' 是「查询过但无因子」的占位，不算真实覆盖。
     conn = sqlite3.connect(str(DB_PATH))
     etf_has = set(
         r[0]
         for r in conn.execute(
             "SELECT DISTINCT d.code FROM adjust_factor d "
-            "JOIN stock_basic s ON s.code=d.code WHERE CAST(s.type AS INTEGER)=5"
+            "JOIN stock_basic s ON s.code=d.code "
+            "WHERE CAST(s.type AS INTEGER)=5 "
+            "AND d.divid_operate_date <> '9999-01-01' "
+            "AND (d.fore_adjust_factor IS NOT NULL "
+            "     OR d.back_adjust_factor IS NOT NULL "
+            "     OR d.adjust_factor IS NOT NULL)"
         ).fetchall()
     )
     conn.close()
-    logger.info(f"补拉后已有复权因子记录的 ETF: {len(etf_has)} / {len(etf_codes)}")
+    logger.info(f"补拉后已有真实复权因子的 ETF: {len(etf_has)} / {len(etf_codes)}")
     return 0
 
 

@@ -112,12 +112,13 @@ def _make_dl(monkeypatch):
     dl.new_rows = 0
     calls = []
     monkeypatch.setattr(dl, "get_stock_ipo_dates", lambda: {})
+    monkeypatch.setattr(dl, "get_etf_without_factor_codes", lambda codes=None: set())
     monkeypatch.setattr(dl, "_get_resume_code", lambda *a, **k: None)
     monkeypatch.setattr(
         dl,
         "_download_kline_batch",
         lambda codes, start, end, ktype, fields, table, adjustflag, resume,
-        ipo_dates=None: calls.append(adjustflag) or 0,
+        ipo_dates=None, unadjustable_etf_codes=None: calls.append(adjustflag) or 0,
     )
     return dl, calls
 
