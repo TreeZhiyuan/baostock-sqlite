@@ -55,11 +55,15 @@ class DataIntegrityChecker:
         
         self.trading_days: list[str] = []
         self.latest_trading_day: str | None = None
-        # K线检查范围：普通股票(type=1) + ETF(type=5)。
+        # K线检查范围：普通股票(type=1) + ETF(type=5)，且仅限上市中(status=1)标的。
+        # 已退市标的(status=0)不再下载数据，故不参与任何数据完整度检查。
         self.stocks: dict[str, dict] = {}
         # 普通股票集合：L1 基础统计与 L4 财报检查仍只针对股票。
         self.equity_codes: set[str] = set()
         self.etf_codes: set[str] = set()
+        # 已退市标的集合：仅用于 L1 元数据统计，不参与数据完整度检查。
+        # 结构 {code: type}，type 区分普通股票(1)与 ETF(5)。
+        self.delisted_codes: dict[str, int] = {}
         # 有真实复权因子的 ETF 才应期望 adj=1/2；其余仅期望 adj=3。
         self.etf_with_factor_codes: set[str] = set()
         self.expected_cutoff: str | None = None
@@ -83,11 +87,14 @@ class DataIntegrityChecker:
     def _load_stock_basic(self):
         """加载 K 线检查范围内的证券基础信息到内存。
 
-        范围 = 普通股票(type=1) + ETF/基金(type=5)。指数/可转债等不在
-        all_stock_* 表中，仍排除。ETF 无季频财报，L4 财务覆盖率只检查
-        self.equity_codes，口径与 FinancialDownloader.exclude_etf_codes 一致。
+        范围 = 普通股票(type=1) + ETF/基金(type=5)，且仅限上市中(status=1)。
+        指数/可转债等不在 all_stock_* 表中，仍排除。ETF 无季频财报，L4 财务
+        覆盖率只检查 self.equity_codes，口径与 FinancialDownloader.exclude_etf_codes 一致。
         type 列在库中既有 TEXT('1')(pandas 首建) 又有 INTEGER(1) 的可能，
         故用 CAST(type AS INTEGER) 兼容两种形态。
+
+        已退市标的(status=0)不再下载数据，故从数据检查集合中剔除，
+        仅记入 self.delisted_codes 供 L1 元数据统计使用。
         """
         if self.codes:
             placeholders = ",".join("?" for _ in self.codes)
@@ -104,13 +111,21 @@ class DataIntegrityChecker:
             ).fetchall()
         for row in rows:
             sec_type = int(row[4]) if row[4] is not None else None
+            status = int(row[5]) if row[5] is not None else None
+
+            # 已退市标的：不再下载数据，仅作元数据统计，不参与数据完整度检查。
+            if status == 0:
+                if sec_type is not None:
+                    self.delisted_codes[row[0]] = sec_type
+                continue
+
             self.stocks[row[0]] = {
                 "code": row[0],
                 "code_name": row[1],
                 "ipo_date": row[2],
                 "out_date": row[3],
                 "type": sec_type,
-                "status": int(row[5]) if row[5] is not None else None,
+                "status": status,
             }
             if sec_type == 1:
                 self.equity_codes.add(row[0])
@@ -133,12 +148,13 @@ class DataIntegrityChecker:
         self.expected_cutoff = max(candidates) if candidates else None
 
     def _effective_end(self, stock: dict) -> str:
-        if stock["status"] == 1:
-            return self.expected_cutoff or ""
-        else:
+        # 检查范围内仅有上市中标的(status=1)，预期截止日即校验基准日对应的
+        # 最近交易日。已退市标的已在上游剔除，不再参与检查。
+        if stock["status"] != 1:
             out_date = stock.get("out_date") or "9999-12-31"
             cutoff = self.expected_cutoff or "9999-12-31"
             return min(out_date, cutoff)
+        return self.expected_cutoff or ""
 
     def _effective_start(self, stock: dict) -> str:
         """预期区间下限：取 start_date 与 ipo_date 的较晚者。
@@ -293,8 +309,7 @@ class DataIntegrityChecker:
                 if self.stocks[code]["status"] == 1
             ),
             "delisted_stocks": sum(
-                1 for code in self.equity_codes
-                if self.stocks[code]["status"] == 0
+                1 for sec_type in self.delisted_codes.values() if sec_type == 1
             ),
             "ipo_date_missing": 0,
             "out_date_missing": 0,
@@ -330,13 +345,9 @@ class DataIntegrityChecker:
                 f"({ipo_missing/len(self.equity_codes)*100:.1f}%)"
             )
 
-        out_missing = sum(
-            1 for code in self.equity_codes
-            if self.stocks[code]["status"] == 0 and not self.stocks[code]["out_date"]
-        )
+        # 已退市标的不再下载数据，也不检查其退市日期完整性，故恒为 0。
+        out_missing = 0
         result["out_date_missing"] = out_missing
-        if out_missing > 0:
-            result["issues"].append(f"退市股票缺少退市日期: {out_missing} 只")
 
         try:
             industry_count = self.conn.execute("SELECT COUNT(DISTINCT code) FROM stock_industry").fetchone()[0]
@@ -499,10 +510,8 @@ class DataIntegrityChecker:
                     gap["missing_recent_days"] = missing_recent
                     break
 
-            if stock["status"] == 1 and latest_date < self.expected_cutoff:
+            if latest_date < self.expected_cutoff:
                 result["latest_cutoff_check"]["active_stocks_behind"] += 1
-            elif stock["status"] == 0 and latest_date < effective_end:
-                result["latest_cutoff_check"]["delisted_stocks_behind"] += 1
 
         return result
 
@@ -794,8 +803,7 @@ class DataIntegrityChecker:
                     if self.stocks[code]["status"] == 1
                 ),
                 "delisted_stocks": sum(
-                    1 for code in self.equity_codes
-                    if self.stocks[code]["status"] == 0
+                    1 for sec_type in self.delisted_codes.values() if sec_type == 1
                 ),
                 "trading_days_covered": f"{self.trading_days[0]} ~ {self.trading_days[-1]}" if self.trading_days else "",
                 "overall_completeness": 0.0,

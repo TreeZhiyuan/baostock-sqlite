@@ -239,6 +239,63 @@ L2 中同一 `code + freq` 在每个 `adjustflag` 循环里重复调用（3 倍�
 
 ---
 
+## 待办 7：停牌/清算 ETF 完全未被识别——元数据滞后 + 项目无"停牌"概念，产生永久假缺口
+
+> 记录日期：2026-12-16。涉及标的：`sh.512390`、`sh.512970`（该问题适用于一切"停牌/清算但 BaoStock 元数据未更新"的证券）。
+
+### 前因（现象与排查链条）
+
+1. 完整性检查 L3 报告把 `sh.512390` / `sh.512970` 列为日线缺口标的，但补洞脚本反复补、永远 0 rows、缺口永远补不上。
+   - `sh.512390` 缺失起点 **2026-09-09**（补齐区间 09-09 ~ 12-15，三个复权口径全 0 rows）；
+   - `sh.512970` 缺失起点 **2026-12-07**（补齐区间 12-07 ~ 12-15，同样全 0 rows）。
+2. 第一层疑似原因曾是增量跳过（`kline_downloader.py` `_download_kline_batch` 中 `if last and last >= effective_end: continue`，日志中 `Downloading...` 与 `0 rows` 之间无 `[API_REQ]` = 根本没发请求）。
+3. 用 `python scripts/fix_daily_only.py --force --code sh.512390` 绕开增量跳过后，这次日志**有 `[API_REQ]`**，BaoStock 对三个 adjustflag 全部返回 rows=0 —— 数据源确认无数据，排除下载端 bug。
+4. WebSearch 核实上交所公告（铁证）：
+   - `sh.512390` 平安MSCI中国A股低波动ETF：2026-09-07 停牌、09-08 最后运作日、**09-09 进入清算**、10-27 终止上市；
+   - `sh.512970` 平安粤港澳大湾区发展主题ETF：2026-12-03 停牌、**12-07 进入清算**；
+   - 库内缺失起点与清算开始日**精确吻合** → BaoStock 返回 0 行是正确行为（清算后无交易数据）。
+
+### 根因（两层叠加）
+
+1. **数据源元数据滞后**：BaoStock `query_stock_basic` 对这两只仍返回 `status=1`、`outDate` 为空（512390 摘牌一个多月后 status 仍未翻 0）。而全量下载每天用查询结果 `if_exists="replace"` 整表重建 `stock_basic`，源头不改，刷多少次元数据都纠正不回来。
+2. **项目全链路没有"停牌"概念**（已逐码核实，无任何针对这两只的识别或标记）：
+   - 下载名单 `config.yaml` `stocks.filter = "type in ('1','5') AND status='1'"` 只认 status → 停牌/清算标的**每天照旧进下载名单**；
+   - K 线退市跳过逻辑依赖 `out_date`（`_download_kline_batch` 第 96-104 行），out_date 为空 → **不生效**；
+   - 唯一"痕迹"`daily_probe_memo`（scope=`zero_new`，item_key=`表|code|adj`）只在**当日内**免重查，次日失效重新探测——它是配额备忘，不是停牌标记；
+   - 日线 `tradestatus` 字段（0=停牌）虽随数据落库，但**没有任何逻辑消费它**做识别；
+   - 完整性检查 L3 `_effective_end()` 仅对 `status=0` 用 out_date 截断期望值 → 这两只被当在市标的按交易日历把 expected 算到检查基准日，**恒产生永远补不上的假缺口**。
+
+### 影响
+
+- L3 假缺口（512390 自 09-09 起约 70 个交易日、512970 自 12-07 起约 6 个交易日）无法修复，拉低整体完整度、误导修复投入（本轮已实际踩坑：先怀疑检查脚本，再怀疑增量跳过，最终确认是数据源+元数据问题）。
+- 下载端每趟对它们白耗请求（adj=3 每次发、返回 0 行；无因子 ETF 的 adj=1/2 已被 ETF 规则跳过，属既有机制）。
+- 非孤例：市场任何"停牌→清算→摘牌"进程中 BaoStock 元数据未同步的证券都会复现同一模式。
+
+### 修复建议（均未实施，动手前需确认方向）
+
+1. **数据层根治（手动 patch）**：将确认清算标的在 `stock_basic` 置 `status='0'`、`out_date=库内最后数据日`（512390 为 2026-09-08、512970 为 2026-12-06，以 `MAX(date)` 实测为准）。⚠️ 每日元数据 replace 会冲掉 patch——需配套改造 `download_stock_basic()`（replace 改 upsert、或 replace 后重放本地覆盖表），否则只能接受每日重打。
+2. **检查端兜底（推荐先做，改动小）**：L3 对"实际最后数据日远早于检查基准日（如连续 ≥20 个交易日无新增）且最近探测 rows=0"的标的，按停牌/清算处理：期望值截断到实际最后数据日，另列"疑似停牌/清算"清单，不计入缺口。
+3. **修复端永久标记**：`--force` 整段重下仍 0 rows 的标的，写入"数据源确认无数据"标记（可仿 `adjust_factor` 的 `9999-01-01` 占位思路），下载/修复端见标记即跳过；设 TTL（如 30 天）到期重探，防止误杀复牌标的。
+4. 日报/完整性摘要中单列"疑似停牌/清算标的"段落，便于人工对照交易所公告复核。
+
+### 复核 SQL
+
+```sql
+-- ① 主数据仍被标"在市"（status=1、out_date 空即为命中）
+SELECT code, code_name, type, status, ipo_date, out_date
+FROM stock_basic WHERE code IN ('sh.512390','sh.512970');
+
+-- ② 库内实际最后数据日（应与清算日前最近交易日吻合）
+SELECT code, MAX(date) FROM all_stock_daily
+WHERE code IN ('sh.512390','sh.512970') AND adjustflag=3 GROUP BY code;
+
+-- ③ 当日空结果探测备忘（只是配额备忘，非停牌标记）
+SELECT * FROM daily_probe_memo
+WHERE item_key LIKE '%512390%' OR item_key LIKE '%51297%';
+```
+
+---
+
 ## 附：相关代码位置速查
 
 | 事项 | 文件 | 关键位置 |
@@ -252,4 +309,8 @@ L2 中同一 `code + freq` 在每个 `adjustflag` 循环里重复调用（3 倍�
 | L2/L3 K线覆盖与空洞 | `scripts/check_data_integrity.py` | `_actual_periods()`、`_expected_periods()`、`check_L3_kline_gaps()` |
 | L8 质量检查 | `scripts/check_data_integrity.py` | `check_L8_data_quality()` |
 | L5 分红检查 | `scripts/check_data_integrity.py` | `check_L5_dividend()` |
+| 退市/停牌跳过判定（依赖 out_date） | `src/downloaders/kline_downloader.py` | `_download_kline_batch()` 中 `stock_out` 分支 |
+| 停牌/清算假缺口期望值截断 | `scripts/check_data_integrity.py` | L3 `_effective_end()`（仅 status=0 截断） |
+| 当日空结果探测备忘（非停牌标记） | `src/downloaders/base.py` | `is_probed_today()` / `mark_probed()`（表 `daily_probe_memo`） |
+| stock_basic 元数据整表重建（replace 冲掉本地 patch） | `src/downloaders/meta_downloader.py` | `download_stock_basic()` |
 | 索引创建入口 | `src/db_manager.py` | `_create_all_stock_daily()` 等 `_create_*()`（仅 `IF NOT EXISTS` 创建，无 DROP） |

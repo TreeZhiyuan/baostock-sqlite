@@ -2,14 +2,22 @@
 """修复数据完整性报告中的空洞
 
 读取 data/integrity_report.json，自动补齐：
-- L3: K线日期空洞（退市股票缺失最后交易日）
+- L3: K线日期空洞（日/周/月，含历史中间空洞）
 - L5: 复权因子缺失记录
 - L6: 指数K线空洞
 
 用法：
-    .venv/bin/python scripts/fix_data_gaps.py
-    .venv/bin/python scripts/fix_data_gaps.py --level 3        # 仅修复 L3
-    .venv/bin/python scripts/fix_data_gaps.py --level 5 6      # 修复 L5 和 L6
+    python scripts/fix_data_gaps.py                       # 修复 L3/L5/L6 全部（仅末端缺口走增量补）
+    python scripts/fix_data_gaps.py --level 3             # 仅修复 L3 日线末端缺口
+    python scripts/fix_data_gaps.py --level 3 --freq weekly monthly --full
+                                                          # 强制重下全部周线/月线历史（修历史空洞）
+    python scripts/fix_data_gaps.py --level 5 6           # 修复 L5 和 L6
+
+说明：
+  --freq  指定要修复的K线频率 (daily/weekly/monthly)，可多次指定，默认 daily。
+  --full  强制整段重下指定频率的全部历史并以 upsert 写回，用于修复历史中间空洞
+          （ETF 周线整段缺失、个股早期月份缺失等增量下载补不到的缺口）。
+          该模式不走下载器的 last>=end 增量跳过逻辑，请求量大，按需使用。
 """
 
 import argparse
@@ -21,7 +29,12 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).parent.parent))
 
-from src.config import DB_PATH
+import baostock as bs
+import pandas as pd
+
+from src.config import DB_PATH, DAILY_KLINE_FIELDS, WEEKLY_MONTHLY_KLINE_FIELDS, RENAME_KLINE
+from src.config_loader import get_kline_adjustflags
+from src.utils.helpers import fetch_all_rows, convert_turn_field
 from src.downloaders.kline_downloader import KlineDownloader
 from src.downloaders.index_downloader import IndexDownloader
 from src.downloaders.dividend_downloader import DividendDownloader
@@ -61,6 +74,151 @@ def fix_l3_kline_gaps(report: dict) -> int:
         dl.close()
     logger.info(f"L3: 共补齐 {total} 行")
     return total
+
+
+def _force_redownload_kline(
+    dl: KlineDownloader,
+    code: str,
+    freq: str,
+    start_date: str,
+    end_date: str,
+) -> int:
+    """强制按指定区间从 BaoStock 重下某只标的的 K 线并 upsert 写回。
+
+    与常规增量下载的区别：不读取库内 last 日期、不受 last>=end 跳过逻辑影响，
+    因此能补齐历史中间的空洞。upsert（INSERT OR REPLACE）保证重复区间幂等。
+
+    Args:
+        dl: 已登录的 KlineDownloader 实例
+        code: 证券代码
+        freq: daily/weekly/monthly
+        start_date: 起始日期 YYYY-MM-DD
+        end_date: 结束日期 YYYY-MM-DD
+
+    Returns:
+        写入的行数（跨所有 adjustflag 之和）
+    """
+    frequency = {"daily": "d", "weekly": "w", "monthly": "m"}[freq]
+    table = f"all_stock_{freq}"
+    fields = DAILY_KLINE_FIELDS if freq == "daily" else WEEKLY_MONTHLY_KLINE_FIELDS
+    cols = fields.split(",")
+
+    # 无真实复权因子的 ETF：BaoStock 对 adj=1/2 只返回不复权数据，跳过以免白耗配额
+    unadjustable = dl.get_etf_without_factor_codes([code])
+
+    total = 0
+    for adjustflag in get_kline_adjustflags(freq):
+        if adjustflag != 3 and code in unadjustable:
+            continue
+        rs = dl.query_with_retry(
+            bs.query_history_k_data_plus,
+            code=code,
+            fields=fields,
+            start_date=start_date,
+            end_date=end_date,
+            frequency=frequency,
+            adjustflag=str(adjustflag),
+        )
+        rows = fetch_all_rows(rs)
+        if not rows:
+            continue
+        df = pd.DataFrame(rows, columns=cols)
+        rename = {k: v for k, v in RENAME_KLINE.items() if k in df.columns}
+        df = df.rename(columns=rename)
+        for col in ["open", "high", "low", "close", "volume", "amount", "preclose"]:
+            if col in df.columns:
+                df[col] = pd.to_numeric(df[col], errors="coerce")
+        if "turn" in df.columns:
+            df["turn"] = df["turn"].apply(convert_turn_field)
+        for col in ["tradestatus", "is_st"]:
+            if col in df.columns:
+                df[col] = pd.to_numeric(df[col], errors="coerce").astype("Int64")
+        dl.save_df(df, table, if_exists="upsert")
+        total += len(df)
+    return total
+
+
+def fix_l3_history_gaps(report: dict, freqs: list[str], full: bool) -> dict[str, dict]:
+    """修复 L3 周线/月线的历史空洞（含中间空洞与整段缺失）。
+
+    默认按报告里每只股票的缺失区间（min~max）重下；--full 时忽略缺失区间，
+    从 ipo_date 到 expected_cutoff 整段重下，用于根治"整段从未下载"的情况。
+
+    Args:
+        report: integrity_report.json 解析后的字典
+        freqs: 要修复的频率列表，如 ["weekly", "monthly"]
+        full: 是否整段重下
+
+    Returns:
+        {freq: {"stocks": 处理股票数, "rows": 写入行数}}
+    """
+    results: dict[str, dict] = {}
+    cutoff = report.get("expected_cutoff") or report.get("check_date")
+    if not cutoff:
+        logger.error("报告中缺少 expected_cutoff/check_date，无法确定重下终点")
+        return results
+
+    dl = KlineDownloader(DB_PATH, logger)
+    try:
+        for freq in freqs:
+            gaps = report.get("L3_kline_gaps", {}).get(freq, [])
+            if not gaps:
+                logger.info(f"L3-{freq}: 无空洞需要修复")
+                continue
+            mode = "全历史" if full else "缺失区间"
+            logger.info(f"L3-{freq}: 以{mode}模式修复 {len(gaps)} 只标的...")
+            stocks_done = 0
+            rows_total = 0
+            for gap in gaps:
+                code = gap["code"]
+                if full:
+                    start = gap.get("ipo_date") or "2000-01-01"
+                    end = cutoff
+                else:
+                    periods = gap.get("missing_periods") or []
+                    if not periods:
+                        continue
+                    # 周期键形如 "2009-W51" / "2026-12"，转成可比较的日期边界
+                    start = _period_to_date(min(periods), is_start=True)
+                    end = _period_to_date(max(periods), is_start=False)
+                    if not start or not end:
+                        continue
+                rows = _force_redownload_kline(dl, code, freq, start, end)
+                rows_total += rows
+                stocks_done += 1
+                time.sleep(0.3)
+            results[freq] = {"stocks": stocks_done, "rows": rows_total}
+            logger.info(f"L3-{freq}: 处理 {stocks_done} 只，写入 {rows_total:,} 行")
+    finally:
+        dl.close()
+    return results
+
+
+def _period_to_date(period: str, is_start: bool) -> str:
+    """把 ISO 周键(YYYY-Www)或月键(YYYY-MM)转成日期边界。
+
+    起点取该周/月第一天，终点取最后一天，确保整段覆盖。
+    """
+    from datetime import date, timedelta
+
+    try:
+        if "-W" in period:
+            year, week = period.split("-W")
+            monday = date.fromisocalendar(int(year), int(week), 1)
+            return monday.isoformat() if is_start else (monday + timedelta(days=6)).isoformat()
+        if len(period) == 7 and period[4] == "-":
+            year, month = int(period[:4]), int(period[5:7])
+            first = date(year, month, 1)
+            if is_start:
+                return first.isoformat()
+            if month == 12:
+                last = date(year + 1, 1, 1) - timedelta(days=1)
+            else:
+                last = date(year, month + 1, 1) - timedelta(days=1)
+            return last.isoformat()
+    except (ValueError, IndexError):
+        return ""
+    return period if "T" in period or len(period) == 10 else ""
 
 
 def fix_l5_adjust_factor(report: dict) -> int:
@@ -123,6 +281,14 @@ def main():
         "--report", type=str, default=str(REPORT_PATH),
         help="报告文件路径 (默认: data/integrity_report.json)",
     )
+    parser.add_argument(
+        "--freq", type=str, action="append", choices=["daily", "weekly", "monthly"],
+        help="L3 要修复的K线频率，可多次指定 (默认: daily)",
+    )
+    parser.add_argument(
+        "--full", action="store_true",
+        help="L3 周/月线强制整段重下历史（修复历史中间空洞/整段缺失），请求量大",
+    )
     args = parser.parse_args()
 
     report_path = Path(args.report)
@@ -140,9 +306,18 @@ def main():
     print(f"校验基准日: {report.get('check_date')}")
     print()
 
-    results = {}
+    freqs = args.freq or ["daily"]
+
+    results: dict[str, int] = {}
     if not levels or 3 in levels:
-        results["L3"] = fix_l3_kline_gaps(report)
+        # 日线末端缺口走原有增量下载；周/月线历史空洞走强制重下
+        if "daily" in freqs:
+            results["L3-daily"] = fix_l3_kline_gaps(report)
+        history_freqs = [f for f in freqs if f in ("weekly", "monthly")]
+        if history_freqs:
+            hist = fix_l3_history_gaps(report, history_freqs, args.full)
+            for freq, stat in hist.items():
+                results[f"L3-{freq}"] = stat["rows"]
     if not levels or 5 in levels:
         results["L5"] = fix_l5_adjust_factor(report)
     if not levels or 6 in levels:
