@@ -1195,6 +1195,8 @@ bs.logout()
  tradeStatus | 交易状态(1：正常交易 0：停牌） |
  code\_name | 证券名称 |
 
+> **项目实测补充（2026-12-22）**：实测确认返回结果**包含 ETF**，且 ETF 的 `tradeStatus` 同样有 `1`（正常交易）与 `0`（停牌），例如 `day=2026-09-08` 命中 `['sh.512390', '0', '平安MSCI中国A股低波动ETF']`。接口只接受日期 `day`，需取回当日全量清单后按 `code` 匹配；非交易日/日K未更新时返回空集且 `error_code` 仍为 `'0'`。抽样脚本与完整响应见 `scripts/probe_query_all_stock_etf.py`、`docs/etf.md` §10。
+
 ## 宏观经济数据
 
 ### 存款利率：query\_deposit\_rate\_data()

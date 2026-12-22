@@ -210,3 +210,51 @@ conn.execute("PRAGMA journal_mode = WAL")                  # 恢复原模式
 6. **不要对所有 ETF 一刀切跳过复权**：`sh.510050` 等有真实因子的 ETF 必须保留 `adj=1/2`。
 7. **清理大表用内存比对 + 批量删除**，避免千万级表自连接导致 OOM/超时。
 8. **VACUUM 前把临时目录切到数据盘**，并在结束后恢复 WAL 模式。
+
+---
+
+## 10. `query_all_stock` 对 ETF 交易状态的返回（2026-12-22 实测）
+
+### 10.1 接口口径
+
+官方文档：<https://www.baostock.com/mainContent?file=pythonAPI.md#query_all_stock>（项目本地副本 `docs/pythonAPI.md` §10.2）。
+
+- 签名：`bs.query_all_stock(day=None)`，**唯一参数是交易日期**（`YYYY-MM-DD`，为空取当天），没有按 `code` 过滤的入口。
+- 返回字段：`code`、`tradeStatus`（`1` 正常交易 / `0` 停牌）、`code_name`；覆盖该交易日的 A 股、指数与 ETF。
+- 与日 K 线同时更新（闭市后）；非交易日或当日日 K 未更新时返回空集，`error_code` 仍为 `'0'`。
+
+### 10.2 验证方法与抽样结果
+
+验证脚本：`scripts/probe_query_all_stock_etf.py`（原始响应 `data/query_all_stock_etf_probe.json`，可读报告 `data/query_all_stock_etf_probe.md`）。从 `stock_basic WHERE type='5'`（1752 只）以 `seed=20261222` 随机抽 3 只，分别用其 `ipo_date` 调用接口，再按 `code` 在结果集中匹配：
+
+| 抽样 ETF | day | error_code / msg | 响应行数（ETF 类 `sh.51*/sz.15*`） | 命中行 |
+|---|---|---|---|---|
+| `sz.158061` 天弘创业板算力基础设施ETF | 2026-09-16 | 0 / success | 7394（1179） | `['sz.158061', '1', '天弘创业板算力基础设施ETF']` |
+| `sh.516750` 富国中证全指建筑材料ETF | 2021-11-05 | 0 / success | 5660（559） | `['sh.516750', '1', '富国中证全指建筑材料ETF']` |
+| `sh.513050` 易方达中证海外中国互联网50(QDII-ETF) | 2017-01-18 | 0 / success | 3791（148） | `['sh.513050', '1', '易方达中证海外中国互联网50(QDII-ETF)']` |
+
+公共响应结构：`fields=['code','tradeStatus','code_name']`、`per_page_count=2000`、`cur_page_num` 依次为 4/3/2（通过 `rs.next()` 自动翻页拉全）、`response_day` 回显请求日期。统一查询 `day=2026-12-15`（库内最新日线日）时三只 ETF 同样全部命中且 `tradeStatus=1`。
+
+### 10.3 停牌 ETF 的 `tradeStatus=0` 实证
+
+结合 TODO 7 中清算停牌标的交叉验证：`day=2026-09-08`（`sh.512390` 停牌日）返回 7380 行、其中 10 条 `tradeStatus=0`，明确包含：
+
+```text
+['sh.512390', '0', '平安MSCI中国A股低波动ETF']
+['sh.512970', '1', '平安粤港澳大湾区发展主题ETF']
+```
+
+**结论：`query_all_stock` 同样返回 ETF 的 `tradeStatus`（含停牌 `0`），可直接用于 ETF 的交易状态识别，但必须按交易日全量拉取后按 `code` 匹配，不能按代码直接查询。**
+
+### 10.4 使用边界与踩坑
+
+1. 空结果 ≠ 无 ETF：非交易日 / 日 K 未更新时 `row_count=0` 但 `error_code='0'`，需先核对 `row_count`。
+2. 服务端偶发中途断连：2026-12-15 一次调用中途打印 `timed out / 接收数据异常` 且恰停在 6000 行，疑似截断；拉取全市场清单后应校验行数/完整性，不可把恰好整千的行数当全量。
+3. 不要把 ETF 代码当 `day` 传入：baostock 内置 `socketutil.send_msg()` 的 `recv()` 无超时，非法请求会导致无限阻塞。脚本通过对 `context.default_socket` 设置 `settimeout()` + 超时重登规避；此时返回 `10002007 网络接收错误` 是本地超时，并非服务端对非法日期的明确错误码。
+4. 清算/摘牌 ETF 在清单中是消失还是保留 `tradeStatus=0`，取决于 BaoStock 当日名单；目前 `stock_basic` 的 `status` 存在滞后（见 TODO 7），不能拿 `stock_basic.status` 与 `query_all_stock.tradeStatus` 混用。
+
+复跑命令（项目根目录）：
+
+```bash
+C:/Users/czy20/miniconda3/envs/py3.11/python.exe scripts/probe_query_all_stock_etf.py --count 3 --seed 20261222
+```
