@@ -2,8 +2,17 @@
 
 > 对应：`TODO.md`【待办 7：停牌/清算标的完全未被识别，产生永久假缺口】
 > 涉及接口：BaoStock `query_all_stock()`（证券代码查询）
-> 日期：2026-12-21
+> 日期：2026-12-21（修订：2026-12-24）
 > 状态：待评审（仅设计，未实施）
+
+---
+
+## 修订记录
+
+| 日期 | 变更 |
+|---|---|
+| 2026-12-21 | 初版：两张新表 + 双信号识别 |
+| 2026-12-24 | **确认 `query_all_stock` 对 type=1（股票）与 type=5（ETF）均返回停牌状态**。据此取消 ETF 特殊降级分支，统一 type=1/5 的停牌识别主路径；`presence_tracked_types` 固定为 `[1, 5]`；`stock_trade_state` 增加 `type` 列。 |
 
 ---
 
@@ -14,9 +23,9 @@
    - `all_stock_snapshot`：`query_all_stock(day=D)` 的**有效性台账**，回答"某天全市场名单是否可信"。
    - `stock_trade_state`：标的处于 `SUSPENDED` / `NO_DATA` / `TERMINATED` 的**状态结论**，回答"某标的从哪天起不该再被期望有数据"。
    - 复用已存在的 `all_stock`（逐日名单明细），**不改其结构**，只补写入路径。
-3. **两条互补识别信号**：
-   - **信号 A（盘中快照）**：每个已完成交易日调用一次 `query_all_stock(day=D)`，落库 `all_stock` + `all_stock_snapshot`。每天 1 次请求。
-   - **信号 B（零行探测）**：对"缺口延伸到尾部"的候选，向 BaoStock 强制查询 `[最后数据日+1, 已完成交易日]`，所有应查 `adjustflag` 均返回 0 行且 `error_code='0'`，才认定"数据源确认无数据"。按标的最多 3 次请求。
+3. **两条互补识别信号**（type=1 与 type=5 完全一致，无 ETF 特殊分支）：
+   - **信号 A（盘中快照，主信号）**：每个已完成交易日调用一次 `query_all_stock(day=D)`，落库 `all_stock` + `all_stock_snapshot`。名单内 `tradeStatus` 直接区分"正常交易(1)/停牌(0)"，名单缺席用于标记"清算/摘牌/数据源不再覆盖"候选。每天 1 次请求。
+   - **信号 B（零行探测，交叉确认）**：对"名单缺席延伸到尾部"的候选，向 BaoStock 强制查询 `[最后数据日+1, 已完成交易日]`，所有应查 `adjustflag` 均返回 0 行且 `error_code='0'`，才认定"数据源确认无数据"。按标的最多 3 次请求。
 4. **检查端（L2/L3）**：以"有效快照覆盖日 + 状态表截断"计算预期集合，尾部假缺口被排除并单独成节列出；保留安全不变量——库内出现晚于 `data_end_date` 的真实数据、或快照显示标的恢复 `tradeStatus=1`，状态立即失效，绝不掩盖真实缺口。
 5. **补洞端（fix_data_gaps + KlineDownloader）**：不再对状态有效标的的尾部空窗反复请求；历史中间空洞照常补。
 6. **为什么不做"按缺口实时反查 query_all_stock"**（见 §7）：接口只按 `day` 返回全市场名单、无停牌历史、无法区分停牌/清算、逐缺口反查会配额爆炸。正确做法是"先铺底（快照落库），再离线对账，跨日累积成状态"。
@@ -42,7 +51,7 @@ stock_basic.status 仍是 1（元数据滞后，每天 replace 冲不掉）
         └─ daily_probe_memo（scope='zero_new'）仅当日内有效，是配额备忘，不是状态
 ```
 
-### 1.2 两类误判（type=1 股票同样适用）
+### 1.2 两类误判（type=1 与 type=5 同样适用）
 
 | 场景 | 现状 | 应如何 |
 |---|---|---|
@@ -50,16 +59,19 @@ stock_basic.status 仍是 1（元数据滞后，每天 replace 冲不掉）
 | **清算/摘牌但元数据未同步（尾部空窗）** | 被当在市标的算到 `expected_cutoff`，永久假缺口 | 截断到 `data_end_date`，单独列"疑似停牌/清算" |
 
 > 实测：`all_stock_daily` 中 `tradestatus=0` 的行约 **175 万+ 条**，当前检查逻辑**零消费**。`sh.512390` 日线停在 2026-09-08、`stock_basic.status` 仍为 1。
+>
+> 本设计针对的停牌/清算识别对 **type=1 与 type=5 无区别**——`query_all_stock` 对二者均返回 `tradeStatus`，识别路径完全统一。
 
 ### 1.3 设计目标与验收
 
 | 目标 | 验收标准 |
 |---|---|
-| 不再产生尾部假缺口 | `sh.512390` / `sh.512970` 及同类标的不进入 L3 真实缺口，完整度不被拉低；另列"停牌/无数据/清算"清单可审计 |
+| 不再产生尾部假缺口 | `sh.512390` / `sh.512970` 及同类标的（含 ETF）不进入 L3 真实缺口，完整度不被拉低；另列"停牌/无数据/清算"清单可审计 |
 | 不掩盖真实缺口 | 历史中间空洞（≤ 最后有效数据日）仍被 L2/L3 检出并可补；标的恢复交易或库内出现新数据，状态自动失效 |
 | 停止无谓请求 | 状态有效标的尾部不再每天被下载/补洞反复请求；到期自动重探，可恢复 |
 | 不破坏现有链路 | `stock_basic` 原样；仅新增表与状态消费点；报告字段向后兼容（新增字段） |
 | 配额可控 | 快照 1 请求/交易日；探测按候选 × 应查复权口径 ≤ 3 请求；支持单趟探测上限 |
+| 类型无差别 | type=1 与 type=5 的停牌/清算识别走同一套代码路径，不出现 ETF 单独降级分支 |
 
 ---
 
@@ -103,6 +115,7 @@ CREATE TABLE IF NOT EXISTS all_stock_snapshot (
 ```sql
 CREATE TABLE IF NOT EXISTS stock_trade_state (
     code              TEXT PRIMARY KEY,  -- 证券代码
+    type              INTEGER NOT NULL,  -- 1 股票 / 5 ETF（状态创建时从 stock_basic 快照，防元数据滞后）
     state             TEXT NOT NULL,     -- SUSPENDED / NO_DATA / TERMINATED
     data_end_date     TEXT NOT NULL,     -- 最后有效数据日；此日之后不再算预期
     first_missing_day TEXT,              -- 首个连续缺席的可信快照日
@@ -115,13 +128,15 @@ CREATE TABLE IF NOT EXISTS stock_trade_state (
 );
 ```
 
-状态语义：
+> `type` 列在状态创建时从 `stock_basic` 固化，避免日后 `stock_basic` 整表重建/元数据滞后导致无法回查标的是股票还是 ETF。复权口径（`_expected_adjustflags`）与 TTL 均依赖 `type`。
 
-| state | 含义 | 典型触发 |
+状态语义（type=1 与 type=5 判定逻辑一致）：
+
+| state | 含义 | 判定信号 |
 |---|---|---|
-| `SUSPENDED` | 临时停牌（预期会复牌） | 快照 `tradeStatus=0` 连续 N 日 |
-| `NO_DATA` | 数据源确认无数据（原因未明） | 尾部零行探测全部 0 行 |
-| `TERMINATED` | 清算/摘牌 | 零行探测 + 多日缺席 + （可选）人工确认 |
+| `SUSPENDED` | 临时停牌（预期会复牌） | 有效快照内 `tradeStatus=0` 连续 N 日 |
+| `NO_DATA` | 数据源确认无数据（原因未明） | 名单缺席 + 零行探测全部 0 行 |
+| `TERMINATED` | 清算/摘牌 | 名单缺席多日 + 零行探测 + （可选）人工确认 |
 
 > `SUSPENDED` 与 `NO_DATA` / `TERMINATED` 的区别在于**是否允许自动重探**：停牌标的应设较短 TTL 频繁重探，清算/无数据标的 TTL 较长或需人工确认。
 
@@ -135,17 +150,17 @@ CREATE TABLE IF NOT EXISTS stock_trade_state (
 每个已完成交易日 D（update_daily / download_all）
         │
         ▼
-① query_all_stock(day=D) —— 1 次请求
+① query_all_stock(day=D) —— 1 次请求（覆盖 type=1 + type=5）
         │ 校验有效后事务写入
-        ├─ all_stock（逐日名单明细）
+        ├─ all_stock（逐日名单明细，含 tradeStatus）
         └─ all_stock_snapshot（快照元信息）
         │
         ▼
 ② StockStateDetector（有配额、可探测）
-        - 快照即时迁移（复牌清状态）
-        - 候选集合：连续缺席 / 停牌无行 / 状态到期 / 补洞候选
-        - query_history_k_data_plus 强制零行探测（全应查 flag）
-        - 确认后写 stock_trade_state（含 TTL）
+        - 快照即时迁移（tradeStatus=1 复牌清状态）
+        - 候选集合：连续缺席 / 停牌 / 状态到期 / 补洞候选
+        - query_history_k_data_plus 强制零行探测（全应查 flag，交叉确认）
+        - 确认后写 stock_trade_state（含 type 与 TTL）
         │
         ├──────────────┬──────────────┐
         ▼              ▼              ▼
@@ -186,19 +201,22 @@ class AllStockDownloader(BaseDownloader):
         return True
 ```
 
+> 快照名单**天然覆盖 type=1 与 type=5**，写入无需按类型过滤；`tradeStatus` 原样落库。
+
 ### 3.3 状态探测（新增 `StockStateDetector`）
 
 建议 `src/utils/trade_state.py`，供下载/检查/补洞三方复用：
 
 - **快照即时迁移**：某标的当日出现在有效快照且 `tradeStatus=1` → 若它在 `stock_trade_state` 中，立即删除该状态（复牌）。
-- **候选集合**：
-  - 连续 N 个有效快照日缺席；
-  - 快照 `tradeStatus=0` 且对应日 K 线无行；
+- **候选集合**（type=1/5 同路径）：
+  - 连续 N 个有效快照日**缺席名单**（→ 候选 `NO_DATA`/`TERMINATED`）；
+  - 有效快照内 `tradeStatus=0` 连续 N 日（→ 候选 `SUSPENDED`）；
   - `next_probe_date` 到期的既有状态；
   - `fix_data_gaps` 补洞后仍 0 行的标的。
-- **零行探测**：对候选，用 `query_history_k_data_plus` 强制查询 `[data_end_date+1, D]`，应查的所有 `adjustflag`（普通股票 1/2/3，无因子 ETF 仅 3）都 0 行且 `error_code='0'`，才确认"数据源无数据"。每次确认 `confirmations += 1`。
+- **零行探测（交叉确认）**：对"缺席"候选，用 `query_history_k_data_plus` 强制查询 `[data_end_date+1, D]`，应查的所有 `adjustflag`（普通股票 1/2/3，无因子 ETF 仅 3）都 0 行且 `error_code='0'`，才确认"数据源无数据"。每次确认 `confirmations += 1`。**停牌候选（名单内有 `tradeStatus=0`）不需要零行探测**——名单已给出状态。
 - **阈值**：`confirmations >= min_confirmations`（默认 2，跨 2 个交易日）才正式置状态；未达标只记 `next_probe_date`。
 - **TTL**：`SUSPENDED` 短 TTL（默认 5 交易日）、`NO_DATA`/`TERMINATED` 长 TTL（默认 30 自然日）到期重探，防止误杀复牌标的。
+- **type 固化**：写状态时从 `stock_basic` 取 `type` 存入 `stock_trade_state.type`，供复权口径与 TTL 判断。
 
 ---
 
@@ -214,9 +232,9 @@ self.valid_snapshot_days = {
         "SELECT day FROM all_stock_snapshot WHERE is_valid=1")
 }
 self.trade_states = {
-    r[0]: {"state": r[1], "data_end_date": r[2]}
+    r[0]: {"state": r[1], "data_end_date": r[2], "type": r[3]}
     for r in conn.execute(
-        "SELECT code, state, data_end_date FROM stock_trade_state")
+        "SELECT code, state, data_end_date, type FROM stock_trade_state")
 }
 ```
 
@@ -232,21 +250,22 @@ def _effective_end(self, stock) -> str:
     return base_end
 ```
 
-### 4.3 停牌"有行"与"无行"的区分
+### 4.3 停牌"有行"与"无行"的区分（type=1/5 一致）
 
 对 `[effective_start, effective_end]` 内每个交易日 `d`，判定该日"是否应期望有 K 线行"：
 
 | 情况 | 判定 |
 |---|---|
 | `d` 不是有效快照覆盖日 | 沿用 `trade_dates` 口径（期望有行） |
-| `d` 是有效快照日，`tradeStatus in (0,1)` 在名单中 | 期望有行（停牌也有 `tradestatus=0` 的行） |
-| `d` 是有效快照日，代码缺席名单 | **不期望有行**（候选"无数据"） |
+| `d` 是有效快照日，`tradeStatus=1` 在名单中 | 期望有行（正常交易） |
+| `d` 是有效快照日，`tradeStatus=0` 在名单中 | 期望有行（停牌也有 `tradestatus=0` 的行，见 §8 P4 预检确认） |
+| `d` 是有效快照日，代码缺席名单 | **不期望有行**（候选"无数据/清算"，需零行探测确认） |
 
 > 关键：**停牌（`tradeStatus=0`）≠ 缺行**。BaoStock 对停牌日仍返回 `tradestatus=0` 的行（`volume/amount=NULL`），所以"名单里有、状态为 0"应算"有数据"，不能剔除，否则会漏检真实缺行。只有"名单里没有 + 零行探测确认"才算"无数据"。
 
 ### 4.4 L2 / L3 预期集合修正
 
-- L3 `expected_dates` 计算改为：`[effective_start, min(effective_end, data_end_date)]` 区间内的交易日，减去"有效快照日且代码缺席"的日期。
+- L3 `expected_dates` 计算改为：`[effective_start, min(effective_end, data_end_date)]` 区间内的交易日，减去"有效快照日且代码缺席名单"的日期。
 - L3 新增输出字段 `excluded_suspended` / `excluded_no_data`：把被截断/排除的尾部空窗单独列出，供审计。
 - L2 覆盖率同理：`expected_periods` 用修正后的预期集合。
 
@@ -283,12 +302,14 @@ snapshot:
   snapshot_min_rows: 3000        # 有效快照最小行数
   snapshot_min_ratio: 0.8        # 与上一有效快照行数比下限
   benchmark_codes: ["sh.000001", "sz.000001"]  # 有效性基准代码
-  presence_tracked_types: [1, 5] # 名单对照跟踪的证券类型
+  presence_tracked_types: [1, 5] # 名单对照跟踪的证券类型（已确认二者均被接口覆盖）
   min_confirmations: 2           # 跨日确认次数阈值
   suspend_ttl_days: 5            # SUSPENDED 重探 TTL
   no_data_ttl_days: 30           # NO_DATA/TERMINATED 重探 TTL
   probe_budget_per_run: 50       # 单趟探测上限
 ```
+
+> `presence_tracked_types` 现固定为 `[1, 5]`，仅作声明用途；不再存在"ETF 不覆盖"的降级分支。
 
 ---
 
@@ -305,15 +326,16 @@ snapshot:
 
 ---
 
-## 8. 上线前必须实测（预检，5 件事）
+## 8. 上线前必须实测（预检，4 件事）
+
+> 相对 v1，原 P2「`query_all_stock` 是否覆盖 ETF」已确认成立，不再列为预检项，改为抽样核验正确性。
 
 | 编号 | 验证内容 | 方法 | 若不成立的后果与对策 |
 |---|---|---|---|
 | P1 | 历史交易日是否可取 | 取 90 个交易日前某日调用，`rows>0` | 不可取则快照只能从上线日开始积累，历史维持日历口径 |
-| P2 | `query_all_stock` 是否覆盖 ETF（type=5） | 普通交易日名单与 `stock_basic` type=1/5 求交集计数 | 不覆盖则 `presence_tracked_types` 只配 `[1]`，ETF 仅靠零行探测 + TTL + 人工确认 |
+| P2 | ETF（type=5）`tradeStatus` 返回正确性抽样 | 取停牌 ETF 与正常 ETF 各若干，比对 `query_all_stock` 的 `tradeStatus` 与交易所公告/`all_stock_daily.tradestatus` | 若 ETF 的 `tradeStatus` 恒为 1 或不返回，则 ETF 的停牌识别降级依赖零行探测（`presence_tracked_types` 仅 `[1]`，回退 v1 方案） |
 | P3 | 目标标的是否在名单/何时消失 | 查 `sh.512390`/`sh.512970` 停牌/清算日前后名单 | 明确"缺失起点"能否由名单缺失给出 |
-| P4 | `tradeStatus=0` 当日是否仍有 K 线行 | 停牌股比对 `query_all_stock` 与 `query_history_k_data_plus` | 决定 `suspended_days_expected`：有行=true，无行=false |
-| P5 | 快照完整性与时点 | 记录样本日行数、`tradeStatus` 分布；收盘后不同时点各查一次 | 设定 `snapshot_min_rows`、基准代码；确定调度在数据更新后 |
+| P4 | `tradeStatus=0` 当日是否仍有 K 线行（type=1/5 各验） | 停牌股/停牌 ETF 比对 `query_all_stock` 与 `query_history_k_data_plus` | 决定 `suspended_days_expected`：有行=true，无行=false |
 
 > 预检命令（只读、各 1~N 次请求）建议实现为 `scripts/manage_stock_state.py preflight`，输出结论并打印建议写入 `config.yaml` 的值。预检通过前**不要开启按名单缺失排除预期日**。
 
@@ -323,12 +345,12 @@ snapshot:
 
 | 阶段 | 内容 | 产出 |
 |---|---|---|
-| 1 | `db_manager.py` 新增 `all_stock_snapshot`、`stock_trade_state` 两张表 | DDL + `smoke_test` 表清单更新 |
+| 1 | `db_manager.py` 新增 `all_stock_snapshot`、`stock_trade_state`（含 `type` 列）两张表 | DDL + `smoke_test` 表清单更新 |
 | 2 | 新增 `AllStockDownloader`，接入 `update_daily.py`（`kline_end_date` 确定后、K 线下载前跑快照） | 下载器 + 接线 |
-| 3 | 新增 `StockStateDetector`（`src/utils/trade_state.py`） | 状态探测/迁移/失效逻辑 |
+| 3 | 新增 `StockStateDetector`（`src/utils/trade_state.py`），type=1/5 统一路径 | 状态探测/迁移/失效逻辑 |
 | 4 | `check_data_integrity.py` 加载快照 + 状态，修正 L2/L3 预期集合，新增排除清单输出 | 检查端改造 |
 | 5 | `KlineDownloader` / `fix_data_gaps` 消费状态表 | 下载/补洞端改造 |
-| 6 | 测试：停牌有行不算缺口、停牌无行算缺口、尾部零行截断、复牌恢复、历史空洞不掩盖 | 单元 + 集成测试 |
+| 6 | 测试：停牌有行不算缺口、停牌无行算缺口、尾部零行截断、复牌恢复、历史空洞不掩盖、ETF 与股票同路径 | 单元 + 集成测试 |
 | 7 | `scripts/manage_stock_state.py`：preflight / confirm / revoke / probe / list | 人工干预 CLI |
 
 ---
@@ -337,5 +359,6 @@ snapshot:
 
 - **误杀复牌标的**：靠 TTL 重探 + 安全不变量（库内出现新数据/快照恢复 `tradeStatus=1` 即失效）兜底。
 - **快照空集误判**：靠 `all_stock_snapshot.is_valid` 五条校验，空集/截断一律不生效。
+- **ETF `tradeStatus` 异常**：若 P2 抽样发现 ETF 的 `tradeStatus` 不可靠，则回退 v1——`presence_tracked_types` 仅 `[1]`，ETF 仅靠零行探测 + TTL + 人工确认（改动面小，仅配置 + 探测候选分支）。
 - **回滚**：两张新表可随时 `DROP`；检查端/下载端/补洞端改动均以"状态表为空即退化回现状"为原则（空表时 `_effective_end` 退化为 `expected_cutoff`），向后兼容。
 - **不动 15GB 大表**：仅新增小表，无 `ALTER`、无 `DROP`、无大表重建。
