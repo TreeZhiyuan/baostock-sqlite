@@ -26,7 +26,7 @@ from typing import Any
 sys.path.insert(0, str(Path(__file__).parent.parent))
 
 from src.config import DB_PATH, INDEX_CODES
-from src.config_loader import get_kline_adjustflags
+from src.config_loader import get_kline_adjustflags, get_min_confirmations
 from src.utils.adjust import get_etf_with_factor_codes
 
 
@@ -67,9 +67,14 @@ class DataIntegrityChecker:
         # 有真实复权因子的 ETF 才应期望 adj=1/2；其余仅期望 adj=3。
         self.etf_with_factor_codes: set[str] = set()
         self.expected_cutoff: str | None = None
+        # 停牌感知:有效快照覆盖日 + 状态表 + 名单对照(见 _load_trade_state)
+        self.valid_snapshot_days: set[str] = set()
+        self.trade_states: dict[str, dict] = {}
+        self.snapshot_presence: dict[str, dict[str, int]] = {}
         
         self._load_trade_dates()
         self._load_stock_basic()
+        self._load_trade_state()
         self._compute_expected_cutoff()
 
     def _load_trade_dates(self):
@@ -147,14 +152,68 @@ class DataIntegrityChecker:
         candidates = [d for d in self.trading_days if d <= self.check_date]
         self.expected_cutoff = max(candidates) if candidates else None
 
+    def _load_trade_state(self):
+        """加载停牌感知所需的快照/状态数据(表不存在时静默退化为现状)。
+
+        - valid_snapshot_days: is_valid=1 的快照日(只有这些天有可信名单可对照)
+        - trade_states: {code: {state, data_end_date, type}} 状态结论
+        - snapshot_presence: {day: {code: trade_status}} 名单对照
+        """
+        try:
+            self.valid_snapshot_days = {
+                r[0] for r in self.conn.execute(
+                    "SELECT day FROM all_stock_snapshot WHERE is_valid = 1"
+                ).fetchall()
+            }
+        except sqlite3.OperationalError:
+            self.valid_snapshot_days = set()
+
+        try:
+            self.trade_states = {
+                r[0]: {"state": r[1], "data_end_date": r[2], "type": r[3]}
+                for r in self.conn.execute(
+                    "SELECT code, state, data_end_date, type FROM stock_trade_state "
+                    "WHERE confirmations >= ?",
+                    (get_min_confirmations(),),
+                ).fetchall()
+            }
+        except sqlite3.OperationalError:
+            self.trade_states = {}
+
+        self.snapshot_presence = {}
+        if self.valid_snapshot_days:
+            placeholders = ",".join("?" for _ in self.valid_snapshot_days)
+            rows = self.conn.execute(
+                f"SELECT day, code, trade_status FROM all_stock "
+                f"WHERE day IN ({placeholders})",
+                tuple(sorted(self.valid_snapshot_days)),
+            ).fetchall()
+            for day, code, ts in rows:
+                self.snapshot_presence.setdefault(day, {})[code] = ts
+
+    def _excluded_dates(self, code: str) -> set[str]:
+        """有效快照覆盖日里该 code 缺席名单的日期(候选清算/无数据,不期望有行)。
+
+        停牌(tradeStatus=0)仍期望有行(BaoStock 停牌日返回 tradestatus=0 的行),
+        故只有"名单缺席"才从预期集合中排除。
+        """
+        if not self.valid_snapshot_days:
+            return set()
+        return {
+            day for day, presence in self.snapshot_presence.items()
+            if code not in presence
+        }
+
     def _effective_end(self, stock: dict) -> str:
         # 检查范围内仅有上市中标的(status=1)，预期截止日即校验基准日对应的
-        # 最近交易日。已退市标的已在上游剔除，不再参与检查。
-        if stock["status"] != 1:
-            out_date = stock.get("out_date") or "9999-12-31"
-            cutoff = self.expected_cutoff or "9999-12-31"
-            return min(out_date, cutoff)
-        return self.expected_cutoff or ""
+        # 最近交易日。叠加停牌/无数据/清算状态截断:状态有效且 data_end_date
+        # 更早时,以 data_end_date 为尾部终点,消除永久假缺口。
+        code = stock["code"]
+        base_end = self.expected_cutoff or ""
+        st = self.trade_states.get(code)
+        if st and st.get("data_end_date") and st["data_end_date"] < base_end:
+            return st["data_end_date"]
+        return base_end
 
     def _effective_start(self, stock: dict) -> str:
         """预期区间下限：取 start_date 与 ipo_date 的较晚者。
@@ -183,14 +242,19 @@ class DataIntegrityChecker:
         return date_str
 
     def _expected_periods(self, code: str, freq: str) -> int:
-        """区间内预期周期数：daily=交易日数，weekly=有交易的周数，monthly=有交易的月数。"""
+        """区间内预期周期数：daily=交易日数，weekly=有交易的周数，monthly=有交易的月数。
+
+        叠加停牌感知:状态截断后的尾部(> data_end_date)与"有效快照缺席名单"的
+        日期均不纳入预期(名单缺席 = 候选清算/无数据,不期望有行)。
+        """
         stock = self.stocks.get(code)
         if not stock or not stock["ipo_date"]:
             return 0
         effective_end = self._effective_end(stock)
         effective_start = self._effective_start(stock)
+        excluded = self._excluded_dates(code)
         keys = {self._period_key(d, freq) for d in self.trading_days
-                if effective_start <= d <= effective_end}
+                if effective_start <= d <= effective_end and d not in excluded}
         return len(keys)
 
     def _actual_periods(self, table: str, code: str, adjustflag: int, freq: str) -> int:
@@ -406,11 +470,32 @@ class DataIntegrityChecker:
             "stocks_with_gaps": 0,
             "total_missing_days": 0,
             "latest_cutoff_check": {"active_stocks_behind": 0, "delisted_stocks_behind": 0},
+            # 停牌/无数据/清算被截断/排除的标的清单(可审计)
+            "excluded_suspended": [],
+            "excluded_no_data": [],
+            "excluded_absent_snapshot_days": 0,
         }
 
         codes = self._get_stock_codes()
         if not codes or not self.expected_cutoff:
             return result
+
+        # 停牌/无数据/清算标的:不进入真实缺口,单独列出
+        for code in codes:
+            st = self.trade_states.get(code)
+            if not st:
+                continue
+            entry = {
+                "code": code,
+                "code_name": self.stocks[code]["code_name"],
+                "state": st["state"],
+                "data_end_date": st["data_end_date"],
+                "type": st.get("type"),
+            }
+            if st["state"] == "SUSPENDED":
+                result["excluded_suspended"].append(entry)
+            else:
+                result["excluded_no_data"].append(entry)
 
         for code in codes:
             stock = self.stocks[code]
@@ -420,7 +505,10 @@ class DataIntegrityChecker:
             effective_end = self._effective_end(stock)
             effective_start = self._effective_start(stock)
             
-            expected_dates = set(d for d in self.trading_days if effective_start <= d <= effective_end)
+            excluded = self._excluded_dates(code)
+            result["excluded_absent_snapshot_days"] += len(excluded)
+            expected_dates = set(d for d in self.trading_days
+                                 if effective_start <= d <= effective_end and d not in excluded)
             
             rows = self.conn.execute(
                 "SELECT DISTINCT date FROM all_stock_daily WHERE code = ? AND adjustflag = 3",
@@ -462,8 +550,9 @@ class DataIntegrityChecker:
 
                 effective_end = self._effective_end(stock)
                 effective_start = self._effective_start(stock)
+                excluded = self._excluded_dates(code)
                 expected = {self._period_key(d, freq) for d in self.trading_days
-                            if effective_start <= d <= effective_end}
+                            if effective_start <= d <= effective_end and d not in excluded}
 
                 rows = self.conn.execute(
                     f"SELECT DISTINCT date FROM {table} WHERE code = ? AND adjustflag = 3",
@@ -510,7 +599,7 @@ class DataIntegrityChecker:
                     gap["missing_recent_days"] = missing_recent
                     break
 
-            if latest_date < self.expected_cutoff:
+            if latest_date < effective_end:
                 result["latest_cutoff_check"]["active_stocks_behind"] += 1
 
         return result
@@ -808,6 +897,18 @@ class DataIntegrityChecker:
                 "trading_days_covered": f"{self.trading_days[0]} ~ {self.trading_days[-1]}" if self.trading_days else "",
                 "overall_completeness": 0.0,
             },
+            "trade_state": {
+                "valid_snapshot_days": len(self.valid_snapshot_days),
+                "suspended": sum(
+                    1 for st in self.trade_states.values() if st["state"] == "SUSPENDED"
+                ),
+                "no_data": sum(
+                    1 for st in self.trade_states.values() if st["state"] == "NO_DATA"
+                ),
+                "terminated": sum(
+                    1 for st in self.trade_states.values() if st["state"] == "TERMINATED"
+                ),
+            },
         }
 
         if not levels or 1 in levels:
@@ -883,6 +984,12 @@ class DataIntegrityChecker:
         lines.append(f"  • ETF 数量:     {summary['etf_count']:,} 只 "
                      f"(有真实复权因子 {summary['etf_with_adjust_factor']:,} 只)")
         lines.append(f"  • 交易日历:     {summary['trading_days_covered']}")
+        if "trade_state" in json_report:
+            ts = json_report["trade_state"]
+            lines.append(
+                f"  • 停牌感知:     有效快照 {ts['valid_snapshot_days']} 天; "
+                f"停牌 {ts['suspended']} / 无数据 {ts['no_data']} / 清算 {ts['terminated']} 只"
+            )
         lines.append("")
 
         lines.append("【各层校验结果】")
@@ -1002,6 +1109,13 @@ class DataIntegrityChecker:
         lines.append(f"  • 日线总缺失交易日:   {l3['total_missing_days']:,} 天")
         lines.append(f"  • 周线存在空洞的股票: {len(l3['weekly'])} 只, 缺失 {sum(g['missing_count'] for g in l3['weekly']):,} 周")
         lines.append(f"  • 月线存在空洞的股票: {len(l3['monthly'])} 只, 缺失 {sum(g['missing_count'] for g in l3['monthly']):,} 月")
+        excluded_susp = l3.get("excluded_suspended", [])
+        excluded_no = l3.get("excluded_no_data", [])
+        if excluded_susp or excluded_no:
+            lines.append("")
+            lines.append("  【停牌/无数据/清算标的(已从缺口预期中截断,不属真实缺口)】")
+            lines.append(f"    - 停牌(SUSPENDED): {len(excluded_susp)} 只")
+            lines.append(f"    - 无数据/清算(NO_DATA/TERMINATED): {len(excluded_no)} 只")
         lines.append("")
         if l3["daily"]:
             lines.append("【日线缺失最严重的股票 (前10)】")

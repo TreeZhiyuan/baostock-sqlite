@@ -58,6 +58,8 @@ class DBManager:
         self._create_money_supply_year(conn)
         self._create_request_count(conn)
         self._create_daily_probe_memo(conn)
+        self._create_all_stock_snapshot(conn)
+        self._create_stock_trade_state(conn)
         conn.commit()
 
     def _create_trade_dates(self, conn: sqlite3.Connection) -> None:
@@ -679,6 +681,50 @@ class DBManager:
             )
         """)
 
+    def _create_all_stock_snapshot(self, conn: sqlite3.Connection) -> None:
+        """证券代码查询快照有效性台账:query_all_stock(day=D)
+
+        记录某天 query_all_stock 是否可信,避免把空结果/截断结果误判为
+        "全市场无证券"。只有 is_valid=1 的 day 才被检查端当作"快照覆盖日"。
+        """
+        conn.execute("""
+            CREATE TABLE IF NOT EXISTS all_stock_snapshot (
+                day             TEXT PRIMARY KEY,   -- query_all_stock(day=D) 的 D
+                fetched_at      TEXT NOT NULL,      -- 拉取时间 YYYY-MM-DD HH:MM:SS
+                row_count       INTEGER NOT NULL,   -- 总行数
+                normal_count    INTEGER NOT NULL,   -- tradeStatus=1 行数
+                suspended_count INTEGER NOT NULL,   -- tradeStatus=0 行数
+                is_valid        INTEGER NOT NULL,   -- 1 完整有效; 0 无效(不参与任何推断)
+                error_msg       TEXT                -- 无效原因
+            )
+        """)
+
+    def _create_stock_trade_state(self, conn: sqlite3.Connection) -> None:
+        """标的交易状态结论表:某标的从哪天起不该再被期望有数据
+
+        记录需要跨日累积才能确认的结论(SUSPENDED/NO_DATA/TERMINATED)与
+        最后有效数据日 data_end_date,供检查/下载/补洞三方截断尾部预期。
+        """
+        conn.execute("""
+            CREATE TABLE IF NOT EXISTS stock_trade_state (
+                code              TEXT PRIMARY KEY,  -- 证券代码
+                type              INTEGER NOT NULL,  -- 1 股票 / 5 ETF(创建时从 stock_basic 固化)
+                state             TEXT NOT NULL,     -- SUSPENDED / NO_DATA / TERMINATED
+                data_end_date     TEXT NOT NULL,     -- 最后有效数据日;此日之后不再算预期
+                first_missing_day TEXT,              -- 首个连续缺席的可信快照日
+                last_evidence_day TEXT,              -- 最近一次证据日
+                confirmations     INTEGER NOT NULL DEFAULT 0,  -- 确认次数(跨日计数)
+                next_probe_date   TEXT,              -- TTL 重探日期;NULL 表示不重探
+                source            TEXT NOT NULL,     -- snapshot / probe / manual
+                updated_at        TEXT NOT NULL,
+                note              TEXT
+            )
+        """)
+        conn.execute(
+            "CREATE INDEX IF NOT EXISTS idx_stock_trade_state_data_end "
+            "ON stock_trade_state(data_end_date)"
+        )
+
     def get_max_date(self, table: str, date_column: str = "date") -> str | None:
         conn = self.get_connection()
         cursor = conn.execute(f"SELECT MAX({date_column}) FROM {table}")
@@ -766,6 +812,12 @@ class DBManager:
 
         if "daily_probe_memo" not in tables:
             self._create_daily_probe_memo(conn)
+
+        if "all_stock_snapshot" not in tables:
+            self._create_all_stock_snapshot(conn)
+
+        if "stock_trade_state" not in tables:
+            self._create_stock_trade_state(conn)
 
         conn.commit()
 

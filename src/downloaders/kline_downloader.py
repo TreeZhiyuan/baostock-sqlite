@@ -1,6 +1,7 @@
 import baostock as bs
 import pandas as pd
 import logging
+import sqlite3
 import time
 from tqdm import tqdm
 
@@ -41,6 +42,8 @@ class KlineDownloader(BaseDownloader):
         batch_size = get_batch_size()
         batch_sleep = get_batch_sleep()
         date_idx = fields.split(",").index("date")
+        # 停牌/无数据/清算状态:data_end_date 之后不再请求(消除永久假缺口)
+        state_ends = self._load_trade_state_ends()
 
         for batch in batch_iterable(codes, batch_size):
             all_rows = []
@@ -82,6 +85,10 @@ class KlineDownloader(BaseDownloader):
                     stock_out = ipo_dates[code][1]
 
                 effective_end = end_date or "9999-99-99"
+                # 状态截断:停牌/无数据/清算标的 data_end_date 之后不再请求
+                state_end = state_ends.get(code)
+                if state_end and state_end < effective_end:
+                    effective_end = state_end
                 effective_start = max(start_date, stock_ipo) if stock_ipo else start_date
                 # 新上市标的边界:挂牌/IPO 日晚于本阶段终点(典型如月线「完整性保护」把
                 # end_date 压到上月末),该标的在此区间无任何 K 线可拉,直接跳过,
@@ -342,6 +349,24 @@ class KlineDownloader(BaseDownloader):
 
         self.logger.info(f"=== All K-line data download complete: {results} ===")
         return results
+
+    def _load_trade_state_ends(self) -> dict[str, str]:
+        """返回 {code: data_end_date} 的停牌/无数据/清算状态截断映射。
+
+        仅返回已确认(confirmations >= min_confirmations)的状态;
+        表不存在时返回空 dict,下载逻辑退化为现状(不截断)。
+        """
+        from src.config_loader import get_min_confirmations
+
+        try:
+            rows = self.conn.execute(
+                "SELECT code, data_end_date FROM stock_trade_state "
+                "WHERE confirmations >= ?",
+                (get_min_confirmations(),),
+            ).fetchall()
+        except sqlite3.OperationalError:
+            return {}
+        return {r[0]: r[1] for r in rows}
 
     def _get_resume_code(
         self, table: str, adjustflag: int, codes: list[str]

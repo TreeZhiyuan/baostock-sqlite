@@ -112,6 +112,7 @@ def run_update(monkeypatch, tmp_path):
         constructed, calls = [], []
         for cls_name in (
             "MetaDownloader",
+            "AllStockDownloader",
             "ComponentDownloader",
             "IndexDownloader",
             "KlineDownloader",
@@ -150,6 +151,7 @@ def test_default_config_runs_all_download_stages(run_update):
     constructed, calls = run_update({}, FRIDAY)
     for cls_name in (
         "MetaDownloader",
+        "AllStockDownloader",
         "IndexDownloader",
         "KlineDownloader",
         "FinancialDownloader",
@@ -158,6 +160,7 @@ def test_default_config_runs_all_download_stages(run_update):
         assert cls_name in constructed
     call_names = {method for _, method in calls}
     for method in (
+        "download_all_stock",
         "download_index_daily",
         "download_daily_kline",
         "download_weekly_kline",
@@ -167,6 +170,12 @@ def test_default_config_runs_all_download_stages(run_update):
         "download_adjust_factor",
     ):
         assert method in call_names, f"expected {method} to run with default config"
+
+
+def test_snapshot_disabled_skips_all_stock_downloader(run_update, monkeypatch):
+    monkeypatch.setattr(update_daily, "is_snapshot_enabled", lambda: False)
+    constructed, _ = run_update({}, FRIDAY)
+    assert "AllStockDownloader" not in constructed
 
 
 # ---------------------------------------------------------------------------

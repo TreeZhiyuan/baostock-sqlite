@@ -12,12 +12,14 @@ from src.config_loader import (
     get_stock_filter,
     get_kline_start_date,
     get_financial_start_year,
+    is_snapshot_enabled,
 )
 from src.db_manager import DBManager
 from src.utils import blacklist
 from src.utils.helpers import run_main_with_report, setup_logging
 from src.downloaders.base import is_past_shutdown_time
 from src.downloaders.meta_downloader import MetaDownloader
+from src.downloaders.all_stock_downloader import AllStockDownloader
 from src.downloaders.component_downloader import ComponentDownloader
 from src.downloaders.index_downloader import IndexDownloader
 from src.downloaders.kline_downloader import KlineDownloader
@@ -82,6 +84,12 @@ def main():
         with MetaDownloader(str(DB_PATH), logger) as dl:
             dl.download_trade_dates()
             dl.download_stock_industry()
+
+        # 全市场快照(query_all_stock):停牌感知完整度排查的信号 A,1 次请求/交易日。
+        # 在 K 线下载前拉取,本趟下载端与下一趟检查端都能消费当天名单。
+        if is_snapshot_enabled():
+            with AllStockDownloader(str(DB_PATH), logger) as dl:
+                dl.download_all_stock(kline_end_date)
 
         # 周一更新指数成分股（基于 target_date 判断）
         if datetime.strptime(target_date, "%Y-%m-%d").weekday() == 0:

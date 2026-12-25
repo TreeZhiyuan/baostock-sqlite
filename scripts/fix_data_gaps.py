@@ -23,6 +23,7 @@
 import argparse
 import json
 import logging
+import sqlite3
 import sys
 import time
 from pathlib import Path
@@ -49,17 +50,57 @@ logger = logging.getLogger(__name__)
 REPORT_PATH = Path("data/integrity_report.json")
 
 
+def _load_trade_state_ends() -> dict[str, str]:
+    """返回 {code: data_end_date} 的停牌/无数据/清算状态截断映射(仅已确认)。
+
+    表缺失或状态未达确认阈值时返回空,补洞退化为现状。
+    """
+    from src.config_loader import get_min_confirmations
+
+    try:
+        conn = sqlite3.connect(f"file:{DB_PATH}?mode=ro", uri=True)
+        rows = conn.execute(
+            "SELECT code, data_end_date FROM stock_trade_state "
+            "WHERE confirmations >= ?",
+            (get_min_confirmations(),),
+        ).fetchall()
+        conn.close()
+        return {r[0]: r[1] for r in rows}
+    except sqlite3.OperationalError:
+        return {}
+
+
 def fix_l3_kline_gaps(report: dict) -> int:
     gaps = report.get("L3_kline_gaps", {}).get("daily", [])
     if not gaps:
         logger.info("L3: 无空洞需要修复")
         return 0
 
-    logger.info(f"L3: 修复 {len(gaps)} 只股票的K线空洞...")
+    # 状态截断:缺口完全落在 data_end_date 之后(尾部假缺口)的不再请求
+    state_ends = _load_trade_state_ends()
+    skipped = 0
+    actionable: list[dict] = []
+    for gap in gaps:
+        code = gap["code"]
+        data_end = state_ends.get(code)
+        missing_dates = gap["missing_dates"]
+        if data_end and missing_dates and min(missing_dates) > data_end:
+            skipped += 1
+            logger.info(f"  {code}: 尾部假缺口(状态截断 {data_end})，跳过")
+            continue
+        actionable.append(gap)
+    if skipped:
+        logger.info(f"L3: 跳过 {skipped} 只停牌/无数据/清算标的的尾部缺口")
+
+    if not actionable:
+        logger.info("L3: 无真实空洞需要修复")
+        return 0
+
+    logger.info(f"L3: 修复 {len(actionable)} 只股票的K线空洞...")
     total = 0
     dl = KlineDownloader(DB_PATH, logger)
     try:
-        for gap in gaps:
+        for gap in actionable:
             code = gap["code"]
             missing_dates = gap["missing_dates"]
             if not missing_dates:
@@ -158,6 +199,8 @@ def fix_l3_history_gaps(report: dict, freqs: list[str], full: bool) -> dict[str,
         logger.error("报告中缺少 expected_cutoff/check_date，无法确定重下终点")
         return results
 
+    state_ends = _load_trade_state_ends()
+
     dl = KlineDownloader(DB_PATH, logger)
     try:
         for freq in freqs:
@@ -171,9 +214,16 @@ def fix_l3_history_gaps(report: dict, freqs: list[str], full: bool) -> dict[str,
             rows_total = 0
             for gap in gaps:
                 code = gap["code"]
+                data_end = state_ends.get(code)
                 if full:
                     start = gap.get("ipo_date") or "2000-01-01"
                     end = cutoff
+                    # 状态截断:整段重下终点压到 data_end_date
+                    if data_end and data_end < end:
+                        end = data_end
+                    if start > end:
+                        logger.info(f"  {code}: 状态截断,尾部无期望,跳过")
+                        continue
                 else:
                     periods = gap.get("missing_periods") or []
                     if not periods:
@@ -182,6 +232,9 @@ def fix_l3_history_gaps(report: dict, freqs: list[str], full: bool) -> dict[str,
                     start = _period_to_date(min(periods), is_start=True)
                     end = _period_to_date(max(periods), is_start=False)
                     if not start or not end:
+                        continue
+                    if data_end and start > data_end:
+                        logger.info(f"  {code}: 尾部假缺口(状态截断 {data_end}),跳过")
                         continue
                 rows = _force_redownload_kline(dl, code, freq, start, end)
                 rows_total += rows

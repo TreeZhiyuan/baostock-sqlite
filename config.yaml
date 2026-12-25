@@ -91,3 +91,17 @@ stocks:
 email:
   enabled: false        # daily_report.py 日报开关
   backup_notify: false  # backup_to_baidu.py 备份结果通知开关
+
+# ---------------------------------------------------------------------------
+# query_all_stock 快照与停牌/清算状态探测 (停牌感知完整度排查)
+# ---------------------------------------------------------------------------
+snapshot:
+  enabled: true                     # 每日快照是否启用
+  snapshot_min_rows: 3000           # 有效快照最小行数(全市场名单)
+  snapshot_min_ratio: 0.8           # 与上一有效快照行数比下限(防半页/截断)
+  benchmark_codes: ["sh.000001", "sz.000001"]  # 有效性基准代码
+  presence_tracked_types: [1, 5]    # 名单对照跟踪的证券类型(已确认二者均被接口覆盖)
+  min_confirmations: 2              # 跨日确认次数阈值
+  suspend_ttl_days: 5               # SUSPENDED 重探 TTL(交易日)
+  no_data_ttl_days: 30              # NO_DATA/TERMINATED 重探 TTL(自然日)
+  probe_budget_per_run: 50          # 单趟零行探测上限

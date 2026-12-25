@@ -250,3 +250,53 @@ def get_minute_frequencies() -> list[str]:
         ["kline", "minute", "frequencies"],
         ["5", "15", "30", "60"],
     )
+
+
+def get_snapshot_config() -> dict[str, Any]:
+    """Get the `snapshot` section (query_all_stock 快照 + 状态探测)."""
+    return load_config().get("snapshot", {})
+
+
+def is_snapshot_enabled() -> bool:
+    """Whether the daily query_all_stock snapshot is enabled."""
+    return get_snapshot_config().get("enabled", True)
+
+
+def get_snapshot_min_rows() -> int:
+    """有效快照最小行数(全市场名单)。"""
+    return get_snapshot_config().get("snapshot_min_rows", 3000)
+
+
+def get_snapshot_min_ratio() -> float:
+    """与上一有效快照行数比下限(防半页/截断)。"""
+    return get_snapshot_config().get("snapshot_min_ratio", 0.8)
+
+
+def get_benchmark_codes() -> list[str]:
+    """有效性基准代码(须出现在快照结果中)。"""
+    return get_snapshot_config().get("benchmark_codes", ["sh.000001", "sz.000001"])
+
+
+def get_presence_tracked_types() -> list[int]:
+    """名单对照跟踪的证券类型(已确认 type=1/5 均被 query_all_stock 覆盖)。"""
+    return get_snapshot_config().get("presence_tracked_types", [1, 5])
+
+
+def get_min_confirmations() -> int:
+    """跨日确认次数阈值。"""
+    return get_snapshot_config().get("min_confirmations", 2)
+
+
+def get_suspend_ttl_days() -> int:
+    """SUSPENDED 状态重探 TTL(交易日)。"""
+    return get_snapshot_config().get("suspend_ttl_days", 5)
+
+
+def get_no_data_ttl_days() -> int:
+    """NO_DATA/TERMINATED 状态重探 TTL(自然日)。"""
+    return get_snapshot_config().get("no_data_ttl_days", 30)
+
+
+def get_probe_budget_per_run() -> int:
+    """单趟零行探测上限。"""
+    return get_snapshot_config().get("probe_budget_per_run", 50)
