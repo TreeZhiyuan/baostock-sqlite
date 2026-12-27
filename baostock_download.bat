@@ -8,7 +8,7 @@ REM Default Python is python3.11 env. Edit PYTHON below to change it.
 REM ============================================================================
 setlocal
 
-set "PYTHON=C:/Users/cuizy52127/AppData/Local/miniconda3/envs/python3.11/python.exe"
+set "PYTHON=C:/Users/czy20/miniconda3/envs/py3.11/python.exe"
 set "SCRIPT_DIR=%~dp0"
 set "RUNNER=%SCRIPT_DIR%scripts\win_runner.py"
 
