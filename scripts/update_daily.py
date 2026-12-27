@@ -20,6 +20,7 @@ from src.utils.helpers import run_main_with_report, setup_logging
 from src.downloaders.base import is_past_shutdown_time
 from src.downloaders.meta_downloader import MetaDownloader
 from src.downloaders.all_stock_downloader import AllStockDownloader
+from src.utils.trade_state import run_daily_state_detection, make_probe_fn
 from src.downloaders.component_downloader import ComponentDownloader
 from src.downloaders.index_downloader import IndexDownloader
 from src.downloaders.kline_downloader import KlineDownloader
@@ -90,6 +91,12 @@ def main():
         if is_snapshot_enabled():
             with AllStockDownloader(str(DB_PATH), logger) as dl:
                 dl.download_all_stock(kline_end_date)
+                # 信号 B:停牌/无数据/清算状态自动探测(复牌迁移→失效→候选→确认)。
+                # 复用快照下载器的网络会话与配额计数;状态落库后本趟 K 线下载端
+                # 即能按 data_end_date 截断尾部,停止对清算标的的无谓请求。
+                run_daily_state_detection(
+                    str(DB_PATH), probe_fn=make_probe_fn(dl), logger=logger
+                )
 
         # 周一更新指数成分股（基于 target_date 判断）
         if datetime.strptime(target_date, "%Y-%m-%d").weekday() == 0:

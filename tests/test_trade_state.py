@@ -21,6 +21,7 @@ from src.db_manager import DBManager
 from src.utils.trade_state import (
     TradeStateStore,
     StockStateDetector,
+    run_daily_state_detection,
     STATE_SUSPENDED,
     STATE_NO_DATA,
     STATE_TERMINATED,
@@ -361,3 +362,127 @@ def test_etf_type5_treated_same_as_equity(tmp_path):
 def get_min_conf() -> int:
     from src.config_loader import get_min_confirmations
     return get_min_confirmations()
+
+
+# ---------------------------------------------------------------------------
+# 每日自动编排 run_daily_state_detection 测试
+# ---------------------------------------------------------------------------
+def test_run_daily_detection_confirms_suspended(tmp_path):
+    """编排:停牌候选直接写 SUSPENDED(名单已给 tradeStatus=0,无需零行探测)。"""
+    _make_db(tmp_path / "s.db")
+    conn = sqlite3.connect(str(tmp_path / "s.db"))
+    _add_stock(conn, "sh.600000", "2026-01-05")
+    _add_daily(conn, "sh.600000", TRADING_DAYS[:1])  # 数据止于 01-05
+    for d in TRADING_DAYS[-2:]:  # 最近 2 个有效快照日停牌
+        _add_snapshot(conn, d, {"sh.600000": 0})
+    conn.commit()
+    conn.close()
+
+    stats = run_daily_state_detection(tmp_path / "s.db", probe_fn=None)
+    assert stats["suspended"] == 1
+    store = TradeStateStore(str(tmp_path / "s.db"))
+    try:
+        assert store.get_state("sh.600000")["state"] == STATE_SUSPENDED
+    finally:
+        store.close()
+
+
+def test_run_daily_detection_confirms_no_data(tmp_path):
+    """编排:缺席候选零行探测,跨日累计到 min_confirmations 才确认。"""
+    _make_db(tmp_path / "s.db")
+    conn = sqlite3.connect(str(tmp_path / "s.db"))
+    _add_stock(conn, "sh.600001", "2026-01-05")
+    _add_daily(conn, "sh.600001", TRADING_DAYS[:1])  # 数据止于 01-05
+    for d in TRADING_DAYS[-2:]:  # 最近 2 个有效快照日均缺席(仅 sh.999999 在名单)
+        _add_snapshot(conn, d, {"sh.999999": 1})
+    conn.commit()
+    conn.close()
+
+    probe = lambda code, s, e, f: []  # noqa: E731
+    stats1 = run_daily_state_detection(tmp_path / "s.db", probe_fn=probe)
+    assert stats1["no_data"] == 0
+    assert stats1["pending"] == 1  # 第一次仅 pending
+
+    stats2 = run_daily_state_detection(tmp_path / "s.db", probe_fn=probe)
+    assert stats2["no_data"] == 1  # 第二次达标确认
+    store = TradeStateStore(str(tmp_path / "s.db"))
+    try:
+        assert store.get_state("sh.600001")["state"] == STATE_NO_DATA
+    finally:
+        store.close()
+
+
+def test_run_daily_detection_skips_unexpired(tmp_path):
+    """编排:已确认且未到期的状态不重复探测(requests=0)。"""
+    from datetime import date, timedelta
+
+    _make_db(tmp_path / "s.db")
+    conn = sqlite3.connect(str(tmp_path / "s.db"))
+    _add_stock(conn, "sh.600001", "2026-01-05")
+    _add_daily(conn, "sh.600001", TRADING_DAYS[:1])
+    for d in TRADING_DAYS[-2:]:
+        _add_snapshot(conn, d, {"sh.999999": 1})
+    conn.commit()
+    conn.close()
+
+    store = TradeStateStore(str(tmp_path / "s.db"))
+    store.upsert_state(
+        "sh.600001", 1, STATE_NO_DATA, TRADING_DAYS[0],
+        confirmations=2,
+        next_probe_date=(date.today() + timedelta(days=10)).isoformat(),
+        source="probe",
+    )
+    store.close()
+
+    calls = []
+
+    def probe(code, s, e, f):
+        calls.append(code)
+        return []
+
+    stats = run_daily_state_detection(tmp_path / "s.db", probe_fn=probe)
+    assert calls == []  # 未到期,不重复探测
+    assert stats["requests"] == 0
+
+
+class _FakeDl:
+    """fake downloader:query_with_retry 记录 kwargs,fetch_all_rows 按 adjustflag 返回。"""
+
+    def __init__(self, rows_by_flag=None):
+        self.rows_by_flag = rows_by_flag or {}
+        self._last_kwargs = {}
+
+    def query_with_retry(self, func, **kwargs):
+        self._last_kwargs = kwargs
+        return object()
+
+    def fetch_all_rows(self, rs):
+        flag = int(self._last_kwargs.get("adjustflag", "3"))
+        return self.rows_by_flag.get(flag, [])
+
+
+def test_fix_gaps_confirm_no_data_after_empty(tmp_path):
+    """fix_data_gaps 反哺:重下 0 行 → 跨日累计到阈值写 NO_DATA。"""
+    import fix_data_gaps as fg
+
+    _make_db(tmp_path / "s.db")
+    conn = sqlite3.connect(str(tmp_path / "s.db"))
+    _add_stock(conn, "sh.600001", "2026-01-05")
+    _add_daily(conn, "sh.600001", TRADING_DAYS[:1])
+    for d in TRADING_DAYS[-2:]:
+        _add_snapshot(conn, d, {"sh.999999": 1})
+    conn.commit()
+    conn.close()
+
+    dl = _FakeDl({1: [], 2: [], 3: []})
+    assert fg._confirm_no_data_after_empty(
+        dl, "sh.600001", db_path=tmp_path / "s.db"
+    ) is False  # 第一次 pending
+    assert fg._confirm_no_data_after_empty(
+        dl, "sh.600001", db_path=tmp_path / "s.db"
+    ) is True  # 第二次确认
+    store = TradeStateStore(str(tmp_path / "s.db"))
+    try:
+        assert store.get_state("sh.600001")["state"] == STATE_NO_DATA
+    finally:
+        store.close()

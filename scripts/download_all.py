@@ -16,6 +16,7 @@ from src.config_loader import (
     get_reports_start_date,
     get_minute_frequencies,
     is_download_enabled,
+    is_snapshot_enabled,
     get_stock_filter,
 )
 from src.utils import blacklist
@@ -24,6 +25,8 @@ from src.utils.helpers import run_main_with_report, setup_logging
 from src.utils.validator import DataValidator
 from src.downloaders.base import is_past_shutdown_time
 from src.downloaders.meta_downloader import MetaDownloader
+from src.downloaders.all_stock_downloader import AllStockDownloader
+from src.utils.trade_state import run_daily_state_detection, make_probe_fn
 from src.downloaders.macro_downloader import MacroDownloader
 from src.downloaders.component_downloader import ComponentDownloader
 from src.downloaders.index_downloader import IndexDownloader
@@ -157,6 +160,17 @@ def main() -> int:
         logger.info(f"No trading day found on or before {target_date}. Skipping K-line download.")
 
     refresh_meta_if_due(args.force_meta, logger)
+
+    # 全市场快照(query_all_stock):停牌感知完整度排查的信号 A,1 次请求/交易日。
+    # 在 K 线下载前拉取;与 update_daily.py 保持同一门控与写入路径。
+    if kline_end_date and is_snapshot_enabled():
+        with AllStockDownloader(str(DB_PATH), logger) as dl:
+            dl.download_all_stock(kline_end_date)
+            # 信号 B:停牌/无数据/清算状态自动探测,复用快照下载器会话与配额计数;
+            # 状态落库后本趟 K 线下载端即按 data_end_date 截断尾部。
+            run_daily_state_detection(
+                str(DB_PATH), probe_fn=make_probe_fn(dl), logger=logger
+            )
 
     codes = _get_stock_codes(DB_PATH, args.codes_file, logger)
 

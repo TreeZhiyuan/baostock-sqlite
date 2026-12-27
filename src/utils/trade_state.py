@@ -412,3 +412,124 @@ class StockStateDetector(TradeStateStore):
         if invalidated:
             logger.info(f"[state] 安全失效(库内新数据): {len(invalidated)} 条")
         return invalidated
+
+
+def make_probe_fn(downloader: Any) -> Callable[[str, str, str, int], list[list]]:
+    """基于已登录的 BaseDownloader 构造零行探测函数(信号 B)。
+
+    复用 downloader.query_with_retry:自动计配额、限流、熔断、重试。探测失败
+    (接口 error_code != "0" 重试耗尽)会抛异常,由 confirm_no_data 捕获并视为
+    "未确认",避免把接口错误误判为"0 行确认无数据"。
+    """
+    import baostock as bs
+
+    def probe(code: str, start: str, end: str, adjustflag: int) -> list[list]:
+        rs = downloader.query_with_retry(
+            bs.query_history_k_data_plus,
+            code=code,
+            fields="date,code,open,high,low,close,volume,amount,adjustflag",
+            start_date=start,
+            end_date=end,
+            frequency="d",
+            adjustflag=str(adjustflag),
+        )
+        return downloader.fetch_all_rows(rs)
+
+    return probe
+
+
+def run_daily_state_detection(
+    db_path: str | Path,
+    probe_fn: Callable[[str, str, str, int], list[list]] | None = None,
+    budget: int | None = None,
+    logger: logging.Logger | None = None,
+) -> dict[str, int]:
+    """每日自动状态探测编排(信号 B),供 update_daily / download_all 在快照落库后调用。
+
+    顺序(设计 §3.1 / §3.3 / §4.5):
+      1. 复牌迁移 + 库内新数据失效(安全不变量,绝不掩盖真实缺口);
+      2. 候选识别(连续停牌 tradeStatus=0 / 连续缺席名单);
+      3. 确认:停牌候选直接写(名单已给状态,无需零行探测);
+              缺席候选走零行探测交叉确认,受 budget 限制;
+      4. TTL 到期重探:由"detect_candidates 每天重跑"天然覆盖——到期状态若仍
+         停牌/缺席会被重新识别并刷新 TTL,若复牌/有新数据已被第 1 步清理。
+
+    已确认且未到期(next_probe_date > 今天)的状态跳过重复确认,避免每天对同一
+    清算/停牌标的白耗探测请求。
+
+    probe_fn 为 None 时仅做迁移/失效/停牌确认,跳过零行探测(便于无网络调用)。
+
+    返回 {migrated, invalidated, suspended, no_data, pending, requests}。
+    """
+    from src.config_loader import (
+        get_min_confirmations,
+        get_probe_budget_per_run,
+        get_kline_adjustflags,
+    )
+
+    log = logger or logging.getLogger("baostock")
+    detector = StockStateDetector(str(db_path))
+    stats = {
+        "migrated": 0,
+        "invalidated": 0,
+        "suspended": 0,
+        "no_data": 0,
+        "pending": 0,
+        "requests": 0,
+    }
+    try:
+        # 1. 安全不变量:复牌迁移 + 库内新数据失效
+        stats["migrated"] = detector.migrate_resumed()
+        stats["invalidated"] = len(detector.invalidate_if_data_after_end())
+
+        # 2. 候选识别
+        candidates = detector.detect_candidates()
+        budget_left = budget if budget is not None else get_probe_budget_per_run()
+        min_conf = get_min_confirmations()
+        today = date.today().isoformat()
+
+        # 3. 确认(跳过已确认且未到期的状态,避免重复探测/重写)
+        for c in candidates:
+            existing = detector.get_state(c["code"])
+            if (
+                existing
+                and existing.get("confirmations", 0) >= min_conf
+                and existing.get("next_probe_date")
+                and existing["next_probe_date"] > today
+            ):
+                continue  # 未到期,不重复确认
+
+            if c["kind"] == "suspended":
+                if detector.confirm_suspended(c["code"], c["first_missing_day"]):
+                    stats["suspended"] += 1
+                continue
+
+            # absent:零行探测交叉确认
+            if probe_fn is None:
+                continue
+            flags = get_kline_adjustflags("daily")
+            if budget_left < len(flags):
+                continue
+            ok = detector.confirm_no_data(
+                c["code"], flags, probe_fn, c["first_missing_day"]
+            )
+            budget_left -= len(flags)
+            stats["requests"] += len(flags)
+            if ok:
+                stats["no_data"] += 1
+            else:
+                stats["pending"] += 1
+    except sqlite3.OperationalError:
+        # 快照/状态表未就绪(如首次运行、库未迁移):退化为现状,静默跳过探测,
+        # 不打断下载主流程。下次运行建表后再自动补上。
+        log.debug("状态探测所需表未就绪,跳过(退化为现状)")
+    finally:
+        detector.close()
+
+    if any(stats[k] for k in ("migrated", "invalidated", "suspended", "no_data", "pending")):
+        log.info(
+            "[state] 每日探测: 迁移 %d 失效 %d 停牌 %d 无数据 %d 待确认 %d 探测请求 %d",
+            stats["migrated"], stats["invalidated"], stats["suspended"],
+            stats["no_data"], stats["pending"], stats["requests"],
+        )
+    return stats

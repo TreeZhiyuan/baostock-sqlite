@@ -71,6 +71,7 @@ class DataIntegrityChecker:
         self.valid_snapshot_days: set[str] = set()
         self.trade_states: dict[str, dict] = {}
         self.snapshot_presence: dict[str, dict[str, int]] = {}
+        self.invalidated_states: list[str] = []
         
         self._load_trade_dates()
         self._load_stock_basic()
@@ -168,6 +169,9 @@ class DataIntegrityChecker:
         except sqlite3.OperationalError:
             self.valid_snapshot_days = set()
 
+        # §4.5 安全不变量:先清理已失效状态,再加载,避免掩盖真实缺口
+        self._invalidate_trade_states(self.valid_snapshot_days)
+
         try:
             self.trade_states = {
                 r[0]: {"state": r[1], "data_end_date": r[2], "type": r[3]}
@@ -190,6 +194,59 @@ class DataIntegrityChecker:
             ).fetchall()
             for day, code, ts in rows:
                 self.snapshot_presence.setdefault(day, {})[code] = ts
+
+    def _invalidate_trade_states(self, valid_snapshot_days: set[str]) -> int:
+        """落实设计 §4.5 安全不变量:状态失效即删除 `stock_trade_state` 记录。
+
+        1. 库内出现晚于 data_end_date 的真实日线行(adjustflag=3) → 失效;
+        2. 有效快照内(且晚于 data_end_date)该 code 的 tradeStatus=1(复牌) → 失效。
+
+        第 2 条限定 day > data_end_date,避免早于状态确认的历史 tradeStatus=1
+        误删后来依据跨日证据确认的停牌/清算状态。表缺失时静默退化为现状。
+        """
+        try:
+            rows = self.conn.execute(
+                "SELECT code, data_end_date FROM stock_trade_state"
+            ).fetchall()
+        except sqlite3.OperationalError:
+            return 0
+        if not rows:
+            return 0
+
+        invalidated: set[str] = set()
+        try:
+            for row in rows:
+                code, data_end = row[0], row[1]
+                if self.conn.execute(
+                    "SELECT 1 FROM all_stock_daily "
+                    "WHERE code = ? AND adjustflag = 3 AND date > ? LIMIT 1",
+                    (code, data_end),
+                ).fetchone():
+                    invalidated.add(code)
+
+            if valid_snapshot_days:
+                placeholders = ",".join("?" for _ in valid_snapshot_days)
+                resumed = self.conn.execute(
+                    f"SELECT DISTINCT s.code FROM all_stock s "
+                    f"JOIN stock_trade_state t ON t.code = s.code "
+                    f"WHERE s.trade_status = 1 AND s.day > t.data_end_date "
+                    f"AND s.day IN ({placeholders})",
+                    tuple(sorted(valid_snapshot_days)),
+                ).fetchall()
+                invalidated.update(r[0] for r in resumed)
+
+            for code in invalidated:
+                self.conn.execute(
+                    "DELETE FROM stock_trade_state WHERE code = ?", (code,)
+                )
+            if invalidated:
+                self.conn.commit()
+        except sqlite3.OperationalError:
+            self.conn.rollback()
+            return 0
+
+        self.invalidated_states = sorted(invalidated)
+        return len(invalidated)
 
     def _excluded_dates(self, code: str) -> set[str]:
         """有效快照覆盖日里该 code 缺席名单的日期(候选清算/无数据,不期望有行)。
@@ -908,6 +965,7 @@ class DataIntegrityChecker:
                 "terminated": sum(
                     1 for st in self.trade_states.values() if st["state"] == "TERMINATED"
                 ),
+                "invalidated": self.invalidated_states,
             },
         }
 
@@ -990,6 +1048,10 @@ class DataIntegrityChecker:
                 f"  • 停牌感知:     有效快照 {ts['valid_snapshot_days']} 天; "
                 f"停牌 {ts['suspended']} / 无数据 {ts['no_data']} / 清算 {ts['terminated']} 只"
             )
+            if ts.get("invalidated"):
+                lines.append(
+                    f"  • 安全失效:     {len(ts['invalidated'])} 条状态因新数据或复牌已清除"
+                )
         lines.append("")
 
         lines.append("【各层校验结果】")
