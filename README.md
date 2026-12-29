@@ -107,6 +107,9 @@ bash scripts/setup_backup_cron.sh 14 0 6   # 每周六 14:00
 - **[代码审查](docs/code_review_2026-04-28.md)** - 全代码逻辑审查报告
 - **[API 请求日志分析](docs/api_request_log_analysis.md)** - 日志统计与异常排查指南
 - **[数据完整性校验方案](docs/data_integrity_check_plan.md)** - 数据校验方案设计与实现
+- **[停牌感知完整度排查设计](docs/superpowers/specs/2026-12-21-suspension-aware-integrity-check-design.md)** - 快照台账、交易状态机与安全失效不变量
+- **[ETF 数据处理指南](docs/etf.md)** - ETF 复权因子判定、下载与校验口径及实测记录
+- **[main-zhiyuan 分支差异](docs/main-zhiyuan_vs_master.md)** - 相对 master 的提交对照与功能清单
 - **[BaoStock API](docs/pythonAPI.md)** - BaoStock官方API文档
 - **[BaoStock复权因子简介](docs/BaoStock复权因子简介.pdf)** - 复权算法说明（PDF）
 
@@ -392,6 +395,17 @@ stocks:
 
 ## 🔄 更新日志
 
+- **2026-12-29**：`main-zhiyuan` 分支功能合集——ETF 全链路支持、停牌感知完整度排查、周/月线历史空洞回补（相对 `master` 17 个提交，49 文件 +5746/-327，详见 [分支差异文档](docs/main-zhiyuan_vs_master.md)）
+  - **新增功能**：
+    1. **停牌感知的完整度精准排查**：新增 `all_stock_snapshot`（每日 `query_all_stock` 有效性台账）与 `stock_trade_state`（`SUSPENDED`/`NO_DATA`/`TERMINATED` 结论及 `data_end_date`）两张表；`AllStockDownloader` 每交易日 1 次请求拉取全市场名单并校验有效性；`TradeStateStore`/`StockStateDetector` 实现复牌即时清状态、跨日确认、TTL 重探，通过 `make_probe_fn` 注入探测函数；检查/下载/补洞三方按 `data_end_date` 截断尾部预期，消除停牌/无数据/清算造成的永久假缺口，同时保留历史中间空洞；落实安全失效不变量（出现晚于 `data_end_date` 的真实 K 线或有效快照 `tradeStatus=1` 即清状态），补洞仍 0 行时累计确认 `NO_DATA` 避免死循环；`update_daily.py`/`download_all.py` 在 K 线下载前自动执行快照与状态探测（受 `snapshot.enabled` 门控），新增 `scripts/manage_stock_state.py` 管理 CLI（`list/confirm/revoke/migrate/detect/probe/preflight`）
+    2. **ETF 全链路纳入与假复权修复**：新增 `src/utils/adjust.py` 统一判定 ETF、真实复权因子与无因子 ETF；无因子 ETF 跳过 `adj=1/2` 下载并只校验 `adj=3`，不再每趟全量重拉；财务/业绩快报/业绩预告跳过 ETF 节省配额；完整性检查 L2/L3/L5 纳入 ETF（L1/L4 仍只统计普通股票，L5 区分 `9999-01-01` 占位因子），日报与容量估算按真实因子调整请求数；`clean_fake_etf_adjustflags.py` 清理历史假复权 144,613 行；实测验证 `query_all_stock` 返回 ETF 交易状态（含停牌 `tradeStatus=0`）
+    3. **周/月线单股下限回补与校验扩展**：周/月线起点改为配置下限 `2000-01-01`，底层按单股 `max(config_start, last, ipo)` 增量，同时拉新与回补单股历史空洞（空表可自举）；`check_data_integrity.py` L2/L3/L6 覆盖周/月线（ISO 周/自然月归一）并新增 `--start`；`fix_data_gaps.py` 新增 `--freq`/`--full` 支持周/月线历史空洞强制重下
+    4. **完整度检查与补洞修复**：剔除退市股（`status=0`）避免误报缺口（仅作 L1 统计）；修正复权因子下载起点为历史起点，避免遗漏除权事件；`query_with_retry` 拦截倒置日期请求与 `ipo > end` 新上市边界，重试默认 5 次并附带 `last_error`
+    5. **选股配置化与配置调整**：全量/增量两处硬编码 SQL 改为读取 `stocks.filter`（全量下载由「所有 type=1 含退市」变为按配置筛选的上市股票与 ETF）；`config.yaml` 更新 `stocks.filter`、`batch_size: 60`、日线起点 `2000-01-01`、周/月线 `start_date`、`daily_request_limit: 48600`、关闭邮件开关，并新增 `snapshot:` 配置段；`config_loader.py` 显式 UTF-8 读取（Windows）
+    6. **Windows 本地启动支持**：新增 `baostock_download.bat` 与 `scripts/win_runner.py`（`init/full/update/check/status/logs/help`，UTF-8 输出）、`requirements.txt`、`AGENTS.md`、`TODO.md`
+  - **新增表与文档**：`all_stock_snapshot`、`stock_trade_state`；[停牌感知排查设计](docs/superpowers/specs/2026-12-21-suspension-aware-integrity-check-design.md)、[ETF 数据处理指南](docs/etf.md)、[退市数据清理设计](docs/delisted_data_cleanup_design.md)、[分支差异文档](docs/main-zhiyuan_vs_master.md)
+  - **测试**：新增 8 组单元测试（`trade_state`、`etf_adjustflag`、`financial_etf_skip`、`index_query_failure`、`kline_query_failure`、`integrity_state_invalidation`、`newly_listed_skip`、`win_runner_encoding`）并适配既有用例；ETF 修复阶段全量 347 例通过
+  - **修改文件**：`src/utils/trade_state.py`（新建）、`src/utils/adjust.py`（新建）、`src/downloaders/all_stock_downloader.py`（新建）、`scripts/manage_stock_state.py`（新建）、`scripts/probe_query_all_stock_etf.py`（新建）、`scripts/clean_fake_etf_adjustflags.py`（新建）、`scripts/backfill_etf_adjust_factor.py`（新建）、`scripts/win_runner.py`（新建）、`baostock_download.bat`（新建）、`config.yaml`、`src/db_manager.py`、`src/config_loader.py`、`src/downloaders/`、`scripts/`、`docs/`、`tests/`、`README.md`
 - **2026-11-21**：修复百度网盘旧备份清理删错方向——每周备份上传成功后被立即自删
   - **问题根因**：`cleanup_old_backups()` 按 `x.get("mtime", 0)` 排序，但网盘 list API 从不返回 `mtime` 字段（实测真实字段为 `server_mtime`/`local_mtime`），排序键恒为 0 使排序完全失效、列表保持 API 升序（旧→新），`backup_files[keep_count:]` 实际选中的是**最新**文件——结果每周备份"上传成功 → 立即删除刚上传的那份"，网盘冻结在最旧 7 份（截止 2026-10-04），而通知邮件因只看上传结果一直报"成功"
   - **附带缺陷**：删除 API 返回 `errno != 0` 也计入 `deleted`，清理数虚报
