@@ -53,20 +53,55 @@ class AllStockDownloader(BaseDownloader):
         )
         return True
 
-    def _validate_snapshot(self, day: str, rows: list[list]) -> tuple[bool, str]:
+    def backfill_all_stock(self, day: str, prev_row_count: int | None = None) -> bool:
+        """历史快照回填:拉取 day=D 的全市场名单并落库(信号 A 的历史回填)。
+
+        与 download_all_stock 的区别在第 4 条校验:回填沿时间升序进行,
+        "上一有效快照"应是回填方向上前一个交易日的行数(prev_row_count),
+        而非库内全局最新的未来快照(否则历史日行数天然更少会被 0.8 阈值误杀)。
+
+        Returns:
+            True 当快照有效并被写入;False 表示无效(原因已写入 all_stock_snapshot)。
+        """
+        rs = self._api_call(bs.query_all_stock, day)
+        if rs.error_code != "0":
+            self._write_invalid_snapshot(day, f"error_code={rs.error_code}")
+            return False
+
+        rows = self.fetch_all_rows(rs)
+        valid, reason = self._validate_snapshot(day, rows, prev_row_count=prev_row_count)
+        if not valid:
+            self._write_invalid_snapshot(day, reason)
+            return False
+
+        self._write_valid_snapshot(day, rows)
+        self.logger.info(
+            f"[SNAPSHOT-BACKFILL] day={day} rows={len(rows)} valid=1"
+        )
+        return True
+
+    def _validate_snapshot(
+        self, day: str, rows: list[list], prev_row_count: int | None = None
+    ) -> tuple[bool, str]:
         """§2.2 有效性判定:全部满足才 is_valid=1。
 
         1. D 是已完成交易日;
         2. 行数 >= snapshot_min_rows;
         3. 基准代码全部在结果中;
         4. 与上一有效快照行数比 >= snapshot_min_ratio。
+
+        prev_row_count 默认 None(走库内全局最新快照,增量场景);回填场景由调用方
+        传入"回填方向上前一个交易日"的行数,避免历史日(行数天然更少)被未来
+        快照的 0.8 阈值误杀。
         """
         # 1. D 须为已完成交易日(交易日历已过滤未来)
         row = self.conn.execute(
             "SELECT is_trading_day FROM trade_dates WHERE calendar_date = ?",
             (day,),
         ).fetchone()
-        if not row or row[0] != 1:
+        # is_trading_day 列在真实库为 TEXT("1"/"0")(pandas 首建),测试库为 INTEGER;
+        # 用 str() 归一,避免 Python 侧 "1" != 1 恒真导致每天都被误判为非交易日。
+        if not row or str(row[0]) != "1":
             return False, f"{day} 不是交易日"
 
         latest = self.conn.execute(
@@ -89,14 +124,18 @@ class AllStockDownloader(BaseDownloader):
             return False, f"基准代码缺失 {missing[:5]}"
 
         # 4. 与上一有效快照行数比
-        prev = self.conn.execute(
-            "SELECT row_count FROM all_stock_snapshot "
-            "WHERE is_valid = 1 ORDER BY day DESC LIMIT 1"
-        ).fetchone()
+        if prev_row_count is None:
+            prev = self.conn.execute(
+                "SELECT row_count FROM all_stock_snapshot "
+                "WHERE is_valid = 1 ORDER BY day DESC LIMIT 1"
+            ).fetchone()
+            prev_count = prev[0] if prev and prev[0] else None
+        else:
+            prev_count = prev_row_count
         ratio = get_snapshot_min_ratio()
-        if prev and prev[0] and len(rows) < prev[0] * ratio:
+        if prev_count and len(rows) < prev_count * ratio:
             return False, (
-                f"行数 {len(rows)} 低于上一有效快照 {prev[0]} 的 {ratio:.0%}"
+                f"行数 {len(rows)} 低于上一有效快照 {prev_count} 的 {ratio:.0%}"
             )
 
         return True, ""

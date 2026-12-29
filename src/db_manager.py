@@ -741,7 +741,8 @@ class DBManager:
         )
         row = cursor.fetchone()
         if row:
-            return row[0] == 1
+            # is_trading_day 在真实库为 TEXT("1"/"0"),测试库为 INTEGER;str() 归一
+            return str(row[0]) == "1"
         return False
 
     def get_latest_trading_day_on_or_before(self, date_str: str) -> str | None:
