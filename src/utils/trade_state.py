@@ -243,7 +243,14 @@ class StockStateDetector(TradeStateStore):
     # 候选识别
     # ------------------------------------------------------------------
     def detect_candidates(self) -> list[dict]:
-        """基于最近连续有效快照日,识别停牌/缺席候选。
+        """基于最近有效快照日,识别停牌/缺席候选。
+
+        停牌候选(tradeStatus=0)由快照直接给出,**单日即可判定**——消除原来
+        「需累积 min_confirmations 个有效快照日才启动」的冷启动门槛(上线首日、
+        回填后首个交易日即能识别停牌标的)。
+
+        缺席候选(名单中消失)单日可能是数据延迟,仍需最近 min_confirmations 个
+        有效快照日交叉确认,避免把单日缺席误判为清算。
 
         Returns:
             [{code, kind, data_end_date, first_missing_day, days}]
@@ -251,29 +258,31 @@ class StockStateDetector(TradeStateStore):
         """
         min_conf = get_min_confirmations()
         days = self.valid_snapshot_days()
-        if len(days) < min_conf:
+        if not days:
             return []
-        recent = days[-min_conf:]
-        presence = self.presence_by_day(recent)
         tracked = self._tracked_codes()
-
         candidates: list[dict] = []
+
+        # 1. 停牌候选:最新有效快照日 tradeStatus=0(名单内且停牌),单日判定
+        latest = days[-1]
+        latest_presence = self.presence_by_day([latest]).get(latest, {})
         for code in tracked:
-            statuses = [
-                (code in presence.get(d, {}), presence.get(d, {}).get(code))
-                for d in recent
-            ]
-            all_suspended = all(present and ts == 0 for present, ts in statuses)
-            all_absent = all(not present for present, _ in statuses)
-            if all_suspended:
+            if latest_presence.get(code) == 0:
                 candidates.append({
                     "code": code,
                     "kind": "suspended",
                     "data_end_date": self.last_data_date(code),
-                    "first_missing_day": recent[0],
-                    "days": recent,
+                    "first_missing_day": latest,
+                    "days": [latest],
                 })
-            elif all_absent:
+
+        # 2. 缺席候选:最近 min_conf 个有效快照日连续缺席
+        if len(days) < min_conf:
+            return candidates
+        recent = days[-min_conf:]
+        presence = self.presence_by_day(recent)
+        for code in tracked:
+            if all(code not in presence.get(d, {}) for d in recent):
                 candidates.append({
                     "code": code,
                     "kind": "absent",
@@ -281,6 +290,7 @@ class StockStateDetector(TradeStateStore):
                     "first_missing_day": recent[0],
                     "days": recent,
                 })
+
         return candidates
 
     def _tracked_codes(self) -> list[str]:
@@ -331,12 +341,18 @@ class StockStateDetector(TradeStateStore):
         adjustflags: list[int],
         probe_fn: Callable[[str, str, str, int], list[list]],
         first_missing_day: str,
+        *,
+        already_probed: bool = False,
     ) -> bool:
         """对"缺席"候选做零行探测交叉确认。
 
         probe_fn(code, start_date, end_date, adjustflag) -> rows。
         所有应查 adjustflag 都返回 0 行才确认;确认后 confirmations 累加,
         达到 min_confirmations 才正式置 NO_DATA 状态。
+
+        already_probed=True 时跳过零行探测:调用方(如 fix_data_gaps 补洞重下)已用
+        download_daily_kline 对尾部区间实查且 0 行,无需再发 len(adjustflags) 次
+        探测请求,直接复用该证据累计确认(仅尾部缺口场景,中间缺口不可传 True)。
         """
         data_end = self.last_data_date(code)
         if not data_end:
@@ -346,14 +362,15 @@ class StockStateDetector(TradeStateStore):
             return False
         start = _next_day(data_end)
 
-        for flag in adjustflags:
-            try:
-                rows = probe_fn(code, start, latest, flag)
-            except Exception as e:  # noqa: BLE001 - 探测失败视为未确认
-                logger.warning(f"[state] 探测 {code} adj={flag} 异常: {e}")
-                return False
-            if rows:
-                return False
+        if not already_probed:
+            for flag in adjustflags:
+                try:
+                    rows = probe_fn(code, start, latest, flag)
+                except Exception as e:  # noqa: BLE001 - 探测失败视为未确认
+                    logger.warning(f"[state] 探测 {code} adj={flag} 异常: {e}")
+                    return False
+                if rows:
+                    return False
 
         existing = self.get_state(code)
         conf = (existing["confirmations"] if existing else 0) + 1

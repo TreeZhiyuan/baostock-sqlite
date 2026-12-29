@@ -15,6 +15,7 @@ consumed downstream.
 import baostock as bs
 import logging
 from datetime import date, datetime
+from pathlib import Path
 
 from src.downloaders.base import BaseDownloader
 from src.config_loader import (
@@ -25,6 +26,24 @@ from src.config_loader import (
 
 # query_all_stock 响应字段(顺序固定)
 ALL_STOCK_FIELDS = ["code", "tradeStatus", "code_name"]
+
+
+def snapshot_marker_path(db_path: str | Path, day: str) -> Path:
+    """快照每日 marker(与 `.meta_fetched_*` 同约定):按快照对应交易日去重。
+
+    同一交易日只需拉一次全市场名单(信号 A),key 用交易日而非自然日——
+    update_daily 与 download_all 计算出的 kline_end_date 相同,跨脚本共用。
+    """
+    return Path(db_path).parent / f".snapshot_fetched_{day}"
+
+
+def should_fetch_snapshot(db_path: str | Path, day: str) -> bool:
+    """是否需拉取 day 的全市场快照(同一交易日只拉一次,跨趟/跨脚本去重)。
+
+    download_all 的 loop 调度会多次调用 main(),靠此 marker 避免重复请求
+    同一天快照、白耗配额。
+    """
+    return not snapshot_marker_path(db_path, day).exists()
 
 
 class AllStockDownloader(BaseDownloader):

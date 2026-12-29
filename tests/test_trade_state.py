@@ -462,7 +462,7 @@ class _FakeDl:
 
 
 def test_fix_gaps_confirm_no_data_after_empty(tmp_path):
-    """fix_data_gaps 反哺:重下 0 行 → 跨日累计到阈值写 NO_DATA。"""
+    """fix_data_gaps 反哺:重下 0 行 → 跨日累计到阈值写 NO_DATA(尾部缺口,复用证据不重复探测)。"""
     import fix_data_gaps as fg
 
     _make_db(tmp_path / "s.db")
@@ -475,14 +475,63 @@ def test_fix_gaps_confirm_no_data_after_empty(tmp_path):
     conn.close()
 
     dl = _FakeDl({1: [], 2: [], 3: []})
+    # 尾部缺口:缺失日(01-06, 01-07)均晚于库内最后数据日(01-05)
+    missing_dates = ["2026-01-06", "2026-01-07"]
     assert fg._confirm_no_data_after_empty(
-        dl, "sh.600001", db_path=tmp_path / "s.db"
+        dl, "sh.600001", missing_dates, db_path=tmp_path / "s.db"
     ) is False  # 第一次 pending
     assert fg._confirm_no_data_after_empty(
-        dl, "sh.600001", db_path=tmp_path / "s.db"
+        dl, "sh.600001", missing_dates, db_path=tmp_path / "s.db"
     ) is True  # 第二次确认
     store = TradeStateStore(str(tmp_path / "s.db"))
     try:
         assert store.get_state("sh.600001")["state"] == STATE_NO_DATA
     finally:
         store.close()
+
+
+def test_confirm_no_data_already_probed_skips_probe(tmp_path):
+    """尾部缺口 already_probed=True 跳过重复零行探测(配额节省),仅累计确认。"""
+    _make_db(tmp_path / "s.db")
+    conn = sqlite3.connect(str(tmp_path / "s.db"))
+    _add_stock(conn, "sh.600001", "2026-01-05")
+    _add_daily(conn, "sh.600001", TRADING_DAYS[:1])
+    _add_snapshot(conn, TRADING_DAYS[3], {"sh.999999": 1})
+    _add_snapshot(conn, TRADING_DAYS[4], {"sh.999999": 1})
+    conn.commit()
+    conn.close()
+
+    detector = StockStateDetector(str(tmp_path / "s.db"))
+    try:
+        calls = []
+
+        def probe(code, s, e, f):
+            calls.append(code)
+            return []
+
+        ok = detector.confirm_no_data(
+            "sh.600001", [1, 2, 3], probe, "2026-01-08", already_probed=True
+        )
+        assert calls == []  # 未发任何探测请求
+        assert ok is False  # 第一次仅 pending
+    finally:
+        detector.close()
+
+
+def test_detect_candidates_single_day_suspended(tmp_path):
+    """冷启动:仅 1 个有效快照日即可识别停牌候选(单日 tradeStatus=0)。"""
+    _make_db(tmp_path / "s.db")
+    conn = sqlite3.connect(str(tmp_path / "s.db"))
+    _add_stock(conn, "sh.600000", "2026-01-05")  # 停牌
+    _add_daily(conn, "sh.600000", TRADING_DAYS[:1])
+    _add_snapshot(conn, TRADING_DAYS[0], {"sh.600000": 0})  # 仅 1 天
+    conn.commit()
+    conn.close()
+
+    detector = StockStateDetector(str(tmp_path / "s.db"))
+    try:
+        candidates = detector.detect_candidates()
+        by_code = {c["code"]: c for c in candidates}
+        assert by_code["sh.600000"]["kind"] == "suspended"
+    finally:
+        detector.close()

@@ -70,20 +70,30 @@ def _load_trade_state_ends() -> dict[str, str]:
         return {}
 
 
-def _confirm_no_data_after_empty(dl: KlineDownloader, code: str, db_path=DB_PATH) -> bool:
+def _confirm_no_data_after_empty(
+    dl: KlineDownloader, code: str, missing_dates: list[str], db_path=DB_PATH
+) -> bool:
     """补洞重下仍 0 行 → 累计确认,达阈值写 NO_DATA(设计 §5.2,打破检查-补洞死循环)。
 
-    复用当前 KlineDownloader 的网络会话做零行探测;探测失败或返回行均视为
-    "未确认",绝不误写状态(历史中间空洞标的不会误触发,因探测针对尾部区间)。
+    尾部缺口(所有缺失日都晚于库内最后数据日)时,`download_daily_kline` 的 0 行就是
+    BaoStock 对尾部区间的真实空结果,直接复用为探测证据(already_probed=True),不再
+    重复发 len(adjustflags) 次探测请求。中间缺口(数据末段之后仍有数据)仍走完整
+    探测,防止把「仍交易标的的历史中间空洞」误写成 NO_DATA。
     """
     from src.utils.trade_state import StockStateDetector, make_probe_fn
     from src.config_loader import get_kline_adjustflags
 
     detector = StockStateDetector(str(db_path))
     try:
-        ok = detector.confirm_no_data(
-            code, get_kline_adjustflags("daily"), make_probe_fn(dl), None
-        )
+        data_end = detector.last_data_date(code)
+        is_tail = bool(data_end and missing_dates and min(missing_dates) > data_end)
+        flags = get_kline_adjustflags("daily")
+        if is_tail:
+            ok = detector.confirm_no_data(
+                code, flags, None, None, already_probed=True
+            )
+        else:
+            ok = detector.confirm_no_data(code, flags, make_probe_fn(dl), None)
     finally:
         detector.close()
     if ok:
@@ -133,7 +143,7 @@ def fix_l3_kline_gaps(report: dict) -> int:
             total += rows
             if rows == 0:
                 # 设计 §5.2:重下仍 0 行 → 累计确认,达阈值写 NO_DATA,打破检查-补洞死循环
-                _confirm_no_data_after_empty(dl, code)
+                _confirm_no_data_after_empty(dl, code, missing_dates)
             time.sleep(0.3)
     finally:
         dl.close()

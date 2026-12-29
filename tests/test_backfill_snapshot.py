@@ -113,3 +113,15 @@ def test_validate_default_uses_db_latest_snapshot(monkeypatch, tmp_path):
     assert "低于上一有效快照" in reason
 
     dl.conn.close()
+
+
+# ---------------------------------------------------------------------------
+# 快照每日 marker:跨趟/跨脚本去重(修复 download_all 多趟重复拉快照)
+# ---------------------------------------------------------------------------
+def test_snapshot_marker_dedup_by_trading_day(tmp_path):
+    db = tmp_path / "t.db"
+    assert adl.should_fetch_snapshot(db, "2026-01-05") is True
+    adl.snapshot_marker_path(db, "2026-01-05").touch()
+    assert adl.should_fetch_snapshot(db, "2026-01-05") is False
+    # 不同交易日仍应拉取
+    assert adl.should_fetch_snapshot(db, "2026-01-06") is True
